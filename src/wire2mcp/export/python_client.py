@@ -8,6 +8,7 @@ from wire2mcp.export._common import (
     build_credential_bindings,
     constant_value,
     credential_env_var,
+    default_value_for_param,
     dynamic_signature_details,
     effective_tool_name,
     engine_for_spec,
@@ -22,6 +23,10 @@ from wire2mcp.export._common import (
     py_repr,
     python_type_for_schema,
     response_fields_for_spec,
+    safe_sample_request_body,
+    sanitize_graphql_query,
+    sanitize_path_template,
+    spec_secret_literals,
 )
 from wire2mcp.ir import (
     EndpointSpec,
@@ -44,6 +49,8 @@ _CLIENT_HELPER_NAMES = {
     "_encode_proto_fields",
     "_encode_proto_scalar",
     "_encode_varint",
+    "_strip_pb_fields",
+    "_merge_proto_fields",
     "_set_nested",
     "_path",
     "_query",
@@ -626,22 +633,88 @@ def _render_common_helpers(features: dict[str, bool]) -> list[str]:
                 "        return fields",
                 "    return fields",
                 "",
+                "def _strip_pb_fields(raw: bytes, skip_numbers: set[int]) -> bytes:",
+                "    if not raw or not skip_numbers:",
+                "        return raw",
+                "    out = bytearray()",
+                "    pos = 0",
+                "    try:",
+                "        while pos < len(raw):",
+                "            start = pos",
+                "            key, pos = _decode_varint(raw, pos)",
+                "            field_number = key >> 3",
+                "            wire_type = key & 7",
+                "            if field_number == 0:",
+                "                return raw",
+                "            if wire_type == 0:",
+                "                _, pos = _decode_varint(raw, pos)",
+                "            elif wire_type == 1:",
+                "                pos += 8",
+                "            elif wire_type == 2:",
+                "                length, pos = _decode_varint(raw, pos)",
+                "                pos += length",
+                "            elif wire_type == 5:",
+                "                pos += 4",
+                "            else:",
+                "                return raw",
+                "            if pos > len(raw):",
+                "                return raw",
+                "            if field_number not in skip_numbers:",
+                "                out.extend(raw[start:pos])",
+                "        return bytes(out)",
+                "    except (ValueError, IndexError):",
+                "        return raw",
+                "",
+                "def _merge_proto_fields(",
+                "    base: bytes,",
+                "    values: Mapping[str, Any],",
+                "    fields: Mapping[str, Any],",
+                ") -> bytes:",
+                "    if not base:",
+                "        return _encode_proto_fields(values, fields)",
+                "    skip: set[int] = set()",
+                "    for name, value in values.items():",
+                "        if value is None:",
+                "            continue",
+                "        spec = fields.get(name)",
+                "        if isinstance(spec, Mapping):",
+                '            raw_field = spec.get("field", 0)',
+                "            if isinstance(raw_field, int):",
+                "                skip.add(raw_field)",
+                "    return _strip_pb_fields(base, skip) + _encode_proto_fields(values, fields)",
+                "",
             ]
         )
     if features["grpc"]:
         lines.extend(
             [
+                "def _decode_base64_segments(raw: bytes) -> bytes:",
+                '    text = "".join(raw.decode("ascii", errors="ignore").split())',
+                "    if not text:",
+                '        return b""',
+                "    parts: list[str] = []",
+                "    current: list[str] = []",
+                "    for char in text:",
+                "        current.append(char)",
+                '        if char == "=" and len(current) % 4 == 0:',
+                '            parts.append("".join(current))',
+                "            current = []",
+                "    if current:",
+                '        parts.append("".join(current))',
+                "    out = bytearray()",
+                "    for part in parts:",
+                '        padded = part + "=" * ((-len(part)) % 4)',
+                "        try:",
+                "            out.extend(base64.b64decode(padded))",
+                "        except ValueError:",
+                "            return raw",
+                "    return bytes(out)",
+                "",
                 "def _decode_grpc_frames(",
                 "    raw: bytes, is_text: bool",
                 ") -> tuple[list[dict[str, Any]], dict[str, str], bytes]:",
                 "    if is_text:",
-                "        decoded_raw: bytes | None = None",
-                "        try:",
-                "            decoded_raw = base64.b64decode(raw)",
-                "        except ValueError:",
-                "            decoded_raw = None",
-                "        if decoded_raw is not None:",
-                "            raw = decoded_raw",
+                "        raw = _decode_base64_segments(raw)",
                 "    frames: list[dict[str, Any]] = []",
                 "    trailers: dict[str, str] = {}",
                 "    pos = 0",
@@ -810,6 +883,7 @@ def _render_endpoint(
     signer_support = dynamics and config.signer_hook
     response_fields = response_fields_for_spec(spec, config)
     use_projection = bool(response_fields)
+    secret_values = spec_secret_literals(spec)
     path_params = [p for p in spec.params if p.location == "path"]
     header_params = [p for p in spec.params if p.location == "header"]
     cookie_params = [p for p in spec.params if p.location == "cookie"]
@@ -838,10 +912,8 @@ def _render_endpoint(
         if not param.required:
             if py_type != "Any" and "None" not in py_type:
                 py_type = f"{py_type} | None"
-            if param.default_value is not None:
-                default_repr = py_repr(param.default_value)
-            else:
-                default_repr = "None"
+            default_value = default_value_for_param(param, secret_values)
+            default_repr = py_repr(default_value) if default_value is not None else "None"
             param_lines.append(f"    {py_name}: {py_type} = {default_repr},")
         else:
             param_lines.append(f"    {py_name}: {py_type},")
@@ -882,10 +954,10 @@ def _render_endpoint(
     body: list[str] = []
 
     # Path
-    path_literal = spec.path_template
+    path_literal = sanitize_path_template(spec)
     for param in path_params:
         if param.kind == "constant":
-            value = constant_value(param)
+            value = constant_value(param, secret_values)
             if value is not None:
                 path_literal = path_literal.replace("{" + param.name + "}", str(value))
     if not path_literal.startswith("/"):
@@ -911,7 +983,7 @@ def _render_endpoint(
     if has_query:
         body.append("    _query: dict[str, str] = {}")
         for param in constant_query:
-            value = constant_value(param)
+            value = constant_value(param, secret_values)
             if value is not None:
                 body.append(
                     f"    _query[{_py_str(param.name)}] = _to_query_value({py_repr(value)})"
@@ -930,7 +1002,7 @@ def _render_endpoint(
                 body.append(assignment)
     body.append("    _headers: dict[str, str] = {}")
     for param in constant_headers:
-        value = constant_value(param)
+        value = constant_value(param, secret_values)
         if value is not None:
             body.append(
                 f"    _headers[{_py_str(param.name)}] = {_py_str(str(value))}"
@@ -966,7 +1038,7 @@ def _render_endpoint(
     if has_cookies:
         body.append("    _cookies: dict[str, str] = {}")
         for param in constant_cookies:
-            value = constant_value(param)
+            value = constant_value(param, secret_values)
             if value is not None:
                 body.append(
                     f"    _cookies[{_py_str(param.name)}] = _to_query_value({py_repr(value)})"
@@ -996,7 +1068,7 @@ def _render_endpoint(
         for param in body_params:
             var_name = graphql_variable_name(param.name)
             if param.kind == "constant":
-                value = constant_value(param)
+                value = constant_value(param, secret_values)
                 if value is not None:
                     if "." in var_name:
                         body.append(
@@ -1028,7 +1100,7 @@ def _render_endpoint(
                 else:
                     body.append(assignment)
         payload_entries = [
-            f'"query": {_py_str(spec.graphql_query or "")}',
+            f'"query": {_py_str(sanitize_graphql_query(spec))}',
             f'"operationName": {_py_str(spec.graphql_operation) if spec.graphql_operation else "None"}',
             '"variables": _variables',
         ]
@@ -1041,7 +1113,7 @@ def _render_endpoint(
         body.append("    _form: dict[str, str] = {}")
         for param in body_params:
             if param.kind == "constant":
-                value = constant_value(param)
+                value = constant_value(param, secret_values)
                 if value is not None:
                     body.append(
                         f"    _form[{_py_str(param.name)}] = _to_query_value({py_repr(value)})"
@@ -1068,7 +1140,7 @@ def _render_endpoint(
             value_entries: list[str] = []
             for param in body_params:
                 if param.kind == "constant":
-                    value = constant_value(param)
+                    value = constant_value(param, secret_values)
                     if value is not None:
                         value_entries.append(
                             f"{_py_str(param.name)}: {py_repr(value)}"
@@ -1085,15 +1157,17 @@ def _render_endpoint(
             values_literal = "{" + ", ".join(value_entries) + "}"
             desc_literal = py_repr(descriptors)
             base_payload = proto_base_payload(spec)
-            base_literal = f"{_py_bytes_literal(base_payload)} + " if base_payload else ""
-            if spec.protocol == "protobuf":
-                body.append(
-                    f"    _body = {base_literal}_encode_proto_fields({values_literal}, {desc_literal})"
+            if base_payload:
+                encoded_call = (
+                    f"_merge_proto_fields({_py_bytes_literal(base_payload)}, "
+                    f"{values_literal}, {desc_literal})"
                 )
             else:
-                body.append(
-                    f"    _payload = {base_literal}_encode_proto_fields({values_literal}, {desc_literal})"
-                )
+                encoded_call = f"_encode_proto_fields({values_literal}, {desc_literal})"
+            if spec.protocol == "protobuf":
+                body.append(f"    _body = {encoded_call}")
+            else:
+                body.append(f"    _payload = {encoded_call}")
                 body.append(
                     '    _frame = b"\\x00" + len(_payload).to_bytes(4, "big") + _payload'
                 )
@@ -1104,7 +1178,7 @@ def _render_endpoint(
             body_built = True
         else:
             body.append(
-                f"    _body = {_iso_response_body_literal(spec.sample_request_body_raw)}"
+                f"    _body = {_iso_response_body_literal(safe_sample_request_body(spec))}"
             )
             body_built = True
     elif expects_body:
@@ -1112,7 +1186,7 @@ def _render_endpoint(
             body.append("    _payload: dict[str, Any] = {}")
             for param in body_params:
                 if param.kind == "constant":
-                    value = constant_value(param)
+                    value = constant_value(param, secret_values)
                     if value is not None:
                         if "." in param.name:
                             body.append(
@@ -1151,7 +1225,7 @@ def _render_endpoint(
                 body.append('    _body = b""')
             body_built = True
         else:
-            sample = spec.sample_request_body_raw
+            sample = safe_sample_request_body(spec)
             if sample:
                 body.append(f"    _body = {_py_bytes_literal(sample)}")
             elif spec.method.upper() not in {"GET", "HEAD"}:
@@ -1307,9 +1381,10 @@ def _render_endpoint(
                 f"        raise ValueError({_py_str('Missing required argument: ' + param.name)})"
             )
             value_expr = f"arguments[{_py_str(param.name)}]"
-        elif param.default_value is not None:
+        elif default_value_for_param(param, spec_secret_literals(spec)) is not None:
+            invoker_default = default_value_for_param(param, spec_secret_literals(spec))
             value_expr = (
-                f"arguments.get({_py_str(param.name)}, {py_repr(param.default_value)})"
+                f"arguments.get({_py_str(param.name)}, {py_repr(invoker_default)})"
             )
         else:
             value_expr = f"arguments.get({_py_str(param.name)})"

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
@@ -11,7 +12,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 
@@ -1393,3 +1394,582 @@ def test_mcp_servers_handle_tools_call(
         assert body["items"][0]["sku"] == "EL-1001"
         for token in ALL_TOKENS:
             assert token not in result.stdout
+
+
+def _pb_entries(data: bytes) -> list[tuple[int, int, Any, int]]:
+    entries: list[tuple[int, int, Any, int]] = []
+    pos = 0
+
+    def read_varint() -> tuple[int, int]:
+        nonlocal pos
+        result = 0
+        shift = 0
+        start = pos
+        while pos < len(data):
+            byte = data[pos]
+            pos += 1
+            result |= (byte & 0x7F) << shift
+            if not (byte & 0x80):
+                return result, pos - start
+            shift += 7
+            if shift > 63:
+                raise ValueError("varint too long")
+        raise ValueError("truncated varint")
+
+    while pos < len(data):
+        key, _ = read_varint()
+        field_number = key >> 3
+        wire_type = key & 7
+        if wire_type == 0:
+            value, size = read_varint()
+            entries.append((field_number, wire_type, value, size))
+        elif wire_type == 1:
+            payload = data[pos : pos + 8]
+            pos += 8
+            entries.append((field_number, wire_type, payload, 8))
+        elif wire_type == 2:
+            length, _ = read_varint()
+            payload = data[pos : pos + length]
+            pos += length
+            entries.append((field_number, wire_type, payload, length))
+        elif wire_type == 5:
+            payload = data[pos : pos + 4]
+            pos += 4
+            entries.append((field_number, wire_type, payload, 4))
+        else:
+            raise ValueError(f"unsupported wire type {wire_type}")
+    return entries
+
+
+def _minimal_spec(
+    tool_name: str,
+    *,
+    base_url: str = "http://127.0.0.1:9",
+    path_template: str = "/api/v2/test",
+    method: str = "POST",
+    protocol: Any = "json",
+    request_content_type: str = "application/json",
+    response_content_type: str = "application/json",
+    params: tuple[ParamSpec, ...] = (),
+    graphql_operation: str | None = None,
+    graphql_query: str | None = None,
+    sample_request_body_raw: bytes = b"",
+) -> EndpointSpec:
+    return EndpointSpec(
+        endpoint_id=f"ep_{tool_name}",
+        tool_name=tool_name,
+        description=f"Synthetic endpoint {tool_name}",
+        method=method,
+        base_url=base_url,
+        path_template=path_template,
+        protocol=protocol,
+        request_content_type=request_content_type,
+        response_content_type=response_content_type,
+        graphql_operation=graphql_operation,
+        graphql_query=graphql_query,
+        params=params,
+        request_schema=None,
+        response_schema=None,
+        response_projection=(),
+        ablation=_ablation(),
+        annotations=WRITE_SAFE,
+        sample_request_body_raw=sample_request_body_raw,
+    )
+
+
+def test_extract_bindings_covers_every_credential_location() -> None:
+    str_schema = SchemaNode(kind="string")
+    secret_values = {
+        "path": "sk_live_path_1234567890abcdef",
+        "query": "sk_live_query_1234567890abcdef",
+        "header": "Bearer sk_live_header_1234567890abcdef",
+        "cookie": "w2m_cookie_1234567890abcdef",
+        "body": "sk_live_body_1234567890abcdef",
+    }
+    spec = _minimal_spec(
+        "all_locations",
+        path_template="/v1/{tenant_token}/run",
+        params=(
+            _param(
+                "tenant_token",
+                "path",
+                "credential",
+                str_schema,
+                required=True,
+                example_values=(secret_values["path"],),
+            ),
+            _param(
+                "api_key",
+                "query",
+                "credential",
+                str_schema,
+                required=True,
+                example_values=(secret_values["query"],),
+            ),
+            _param(
+                "authorization",
+                "header",
+                "credential",
+                str_schema,
+                required=True,
+                example_values=(secret_values["header"],),
+            ),
+            _param(
+                "w2m_sess",
+                "cookie",
+                "credential",
+                str_schema,
+                required=True,
+                example_values=(secret_values["cookie"],),
+            ),
+            _param(
+                "password",
+                "body",
+                "credential",
+                str_schema,
+                required=True,
+                example_values=(secret_values["body"],),
+            ),
+            _param("name", "body", "variable", str_schema, required=True, example_values=("widget",)),
+        ),
+    )
+    bindings = extract_secret_bindings([spec])
+    by_env = {binding.env_var: binding for binding in bindings}
+    assert set(by_env) == {
+        "WIRE2MCP_PATH_TENANT_TOKEN",
+        "WIRE2MCP_QUERY_API_KEY",
+        "WIRE2MCP_HEADER_AUTHORIZATION",
+        "WIRE2MCP_COOKIE_W2M_SESS",
+        "WIRE2MCP_BODY_PASSWORD",
+    }
+    assert by_env["WIRE2MCP_HEADER_AUTHORIZATION"].prefix == "Bearer "
+    assert by_env["WIRE2MCP_PATH_TENANT_TOKEN"].sample_value == secret_values["path"]
+    assert by_env["WIRE2MCP_QUERY_API_KEY"].sample_value == secret_values["query"]
+    assert by_env["WIRE2MCP_BODY_PASSWORD"].sample_value == secret_values["body"]
+
+    config = ExportConfig(runtime="both")
+    for text in (
+        generate_python_client([spec], config),
+        generate_ts_client([spec], config),
+        generate_mcp_python([spec], config),
+        generate_mcp_ts([spec], config),
+        generate_curl_commands([spec], config),
+    ):
+        for value in secret_values.values():
+            assert value.removeprefix("Bearer ") not in text
+            assert value not in text
+        for env_var in by_env:
+            assert env_var in text or env_var.split("_")[-1] in text
+
+
+def test_scanner_rejects_urls_graphql_and_encoded_secret_forms() -> None:
+    secret = TOK_GQL
+    encoded_forms = {
+        "plain": secret,
+        "urlencoded": quote(secret, safe=""),
+        "full_percent": "".join(f"%{byte:02x}" for byte in secret.encode()),
+        "base64": base64.b64encode(secret.encode()).decode(),
+        "hex_escaped": "".join(f"\\x{byte:02x}" for byte in secret.encode()),
+        "hex_0x": ", ".join(f"0x{byte:02x}" for byte in secret.encode()),
+        "decimal": ", ".join(str(byte) for byte in secret.encode()),
+    }
+    assert scan_for_leaked_secrets(f"https://api.example.com/v2?api_key={secret}")
+    assert scan_for_leaked_secrets(f"https://api.example.com/hooks/{secret}")
+    assert scan_for_leaked_secrets('mutation Login { login(password: "hunter2") { token } }')
+    assert scan_for_leaked_secrets('{"client_secret": "super-value"}')
+    assert scan_for_leaked_secrets('{"api_key": "value-12345"}')
+    assert scan_for_leaked_secrets("https://api.example.com/v2?api_key=Zx9Qw2Er7Ty4Ui8Op5")
+    for label, form in encoded_forms.items():
+        assert scan_for_leaked_secrets(f"payload = {form}", [secret]), label
+    bindings = [
+        SecretBinding(
+            env_var="WIRE2MCP_HEADER_AUTHORIZATION",
+            location="header",
+            name="authorization",
+            prefix="Bearer ",
+            sample_value=secret,
+        )
+    ]
+    for form in encoded_forms.values():
+        with pytest.raises(SecretLeakError):
+            assert_no_leaks({"client.py": f"leaked = {form}"}, bindings)
+
+    clean_texts = [
+        "def snake_case_identifier_name(pascal_case_name):\n    return 1\n",
+        'env = os.environ["WIRE2MCP_HEADER_AUTHORIZATION"]\n',
+        'schema = {"type": "string", "contentEncoding": "base64", "properties": {"heading": {}}}\n',
+        "cookie_name = \"w2m_sess\"\n",
+        'api_key = os.environ["WIRE2MCP_QUERY_API_KEY"]\n',
+    ]
+    for text in clean_texts:
+        assert scan_for_leaked_secrets(text, []) == [], text
+
+
+def test_curl_shell_injection_literals_are_inert(tmp_path: Path) -> None:
+    str_schema = SchemaNode(kind="string")
+    marker = tmp_path / "w2m_pwned_marker"
+    injection = f"$(touch {marker})"
+    spec = _minimal_spec(
+        "injection_probe",
+        method="GET",
+        protocol="json",
+        request_content_type="",
+        path_template="/api/v2/items/{item_id}",
+        params=(
+            _param(
+                "w2m_sess",
+                "cookie",
+                "credential",
+                str_schema,
+                required=True,
+                example_values=(TOK_SESSION,),
+            ),
+            _param(
+                "lang",
+                "cookie",
+                "constant",
+                str_schema,
+                required=True,
+                default_value=injection,
+            ),
+            _param(
+                "x-trace",
+                "header",
+                "variable",
+                str_schema,
+                required=False,
+                default_value="trace_1",
+            ),
+            _param(
+                "item_id",
+                "path",
+                "variable",
+                str_schema,
+                required=True,
+                default_value="item_7",
+            ),
+            _param(
+                "note",
+                "query",
+                "variable",
+                str_schema,
+                required=False,
+                example_values=("hello",),
+            ),
+        ),
+    )
+    config = ExportConfig(runtime="python")
+    out_dir = tmp_path / "bundle"
+    files = export_bundle([spec], out_dir, config)
+    commands = files["commands.sh"].read_text(encoding="utf-8")
+    assert injection in commands
+    assert "x-trace" in commands and "lang=" in commands
+    syntax = _run(["bash", "-n", str(files["commands.sh"])])
+    assert syntax.returncode == 0, syntax.stdout + syntax.stderr
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    log_path = tmp_path / "curl_args.log"
+    fake_curl = fake_bin / "curl"
+    fake_curl.write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "%s\\n" "$*" > {log_path}\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_curl.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["WIRE2MCP_COOKIE_W2M_SESS"] = TOK_SESSION
+    execution = _run(["bash", str(files["commands.sh"])], env=env)
+    assert execution.returncode == 0, execution.stdout + execution.stderr
+    assert not marker.exists()
+    assert injection in log_path.read_text(encoding="utf-8")
+
+    bindings = extract_secret_bindings([spec])
+    env_template = render_env_template(
+        [
+            SecretBinding(
+                env_var="WIRE2MCP_COOKIE_W2M_SESS",
+                location="cookie",
+                name="w2m_sess",
+                sample_value=injection,
+            )
+        ],
+        include_values=True,
+    )
+    assert "WIRE2MCP_COOKIE_W2M_SESS='" + injection.replace("'", "'\\''") + "'" in env_template
+    assert bindings
+
+
+def test_curl_json_post_sse_renders_body_and_variable_cookie_header() -> None:
+    str_schema = SchemaNode(kind="string")
+    spec = _minimal_spec(
+        "stream_with_json",
+        method="POST",
+        protocol="sse",
+        request_content_type="application/json",
+        response_content_type="text/event-stream",
+        path_template="/api/v2/events",
+        params=(
+            _param("topic", "body", "variable", str_schema, required=True, default_value="deploy"),
+            _param(
+                "password",
+                "body",
+                "credential",
+                str_schema,
+                required=True,
+                example_values=(TOK_GQL,),
+            ),
+            _param("x-trace", "header", "variable", str_schema, required=False, default_value="tr_9"),
+            _param("lang", "cookie", "variable", str_schema, required=False, default_value="en"),
+        ),
+    )
+    bindings = extract_secret_bindings([spec])
+    command = generate_curl_command(spec, bindings)
+    assert "--data" in command
+    assert '"topic":"deploy"' in command
+    assert "${WIRE2MCP_BODY_PASSWORD}" in command
+    assert TOK_GQL not in command
+    assert "x-trace: tr_9" in command
+    assert "lang=en" in command
+    assert "application/json" in command
+
+    commands = generate_curl_commands([spec], ExportConfig(runtime="python"))
+    assert "--data" in commands
+    assert '"topic"' in commands
+    assert "${WIRE2MCP_BODY_PASSWORD}" in commands
+    assert TOK_GQL not in commands
+    assert "x-trace" in commands and "lang=" in commands
+
+
+def test_generated_clients_do_not_embed_sensitive_sample_bodies_or_defaults(tmp_path: Path) -> None:
+    str_schema = SchemaNode(kind="string")
+    secret = TOK_RPC
+    proto_spec = _minimal_spec(
+        "proto_credential",
+        protocol="protobuf",
+        request_content_type="application/x-protobuf",
+        response_content_type="application/x-protobuf",
+        params=(
+            _param(
+                "service",
+                "body",
+                "variable",
+                str_schema,
+                required=True,
+                example_values=("checkout-api",),
+            ),
+            _param(
+                "api_secret",
+                "body",
+                "credential",
+                SchemaNode(kind="string", wire_field_number=2, wire_type=2),
+                required=True,
+                example_values=(secret,),
+            ),
+        ),
+        sample_request_body_raw=_pb_bytes(1, b"captured") + _pb_bytes(2, secret.encode()),
+    )
+    text_spec = _minimal_spec(
+        "text_sample",
+        protocol="text",
+        request_content_type="text/plain; charset=utf-8",
+        response_content_type="text/plain",
+        params=(
+            _param(
+                "authorization",
+                "header",
+                "credential",
+                str_schema,
+                required=True,
+                example_values=(f"Bearer {secret}",),
+            ),
+            _param(
+                "password",
+                "body",
+                "variable",
+                str_schema,
+                required=False,
+                default_value=secret,
+                example_values=(secret,),
+            ),
+        ),
+        sample_request_body_raw=(
+            f'token="{secret}"\n'.encode()
+        ),
+    )
+    config = ExportConfig(runtime="both")
+    out_dir = tmp_path / "bundle"
+    files = export_bundle([proto_spec, text_spec], out_dir, config)
+    for name, path in files.items():
+        text = path.read_text(encoding="utf-8")
+        assert secret not in text, name
+        assert base64.b64encode(secret.encode()).decode() not in text, name
+        assert ", ".join(str(byte) for byte in secret.encode()) not in text, name
+        assert ", ".join(f"0x{byte:02x}" for byte in secret.encode()) not in text, name
+        assert "".join(f"\\x{byte:02x}" for byte in secret.encode()) not in text, name
+    assert_no_leaks(
+        {name: path.read_text(encoding="utf-8") for name, path in files.items()},
+        extract_secret_bindings([proto_spec, text_spec]),
+    )
+    assert "_merge_proto_fields" in files["client.py"].read_text(encoding="utf-8")
+    assert "_merge_proto_fields" in files["client.ts"].read_text(encoding="utf-8")
+
+
+class _CaptureHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    captured: list[bytes] = []
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("content-length", "0"))
+        type(self).captured.append(self.rfile.read(length) if length > 0 else b"")
+        body = _pb_bytes(1, b"ok")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-protobuf")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@pytest.mark.parametrize("runtime_kind", ["python", "ts"])
+def test_protobuf_override_negative_varint_and_int64_precision(
+    tmp_path: Path, runtime_kind: str
+) -> None:
+    spec = _minimal_spec(
+        "proto_probe",
+        protocol="protobuf",
+        request_content_type="application/x-protobuf",
+        response_content_type="application/x-protobuf",
+        params=(
+            _param(
+                "values",
+                "body",
+                "variable",
+                SchemaNode(
+                    kind="array",
+                    wire_field_number=1,
+                    wire_type=2,
+                    items=SchemaNode(kind="string"),
+                ),
+                required=True,
+            ),
+            _param(
+                "delta",
+                "body",
+                "variable",
+                SchemaNode(kind="integer", wire_field_number=2, wire_type=0),
+                required=True,
+            ),
+            _param(
+                "big",
+                "body",
+                "variable",
+                SchemaNode(kind="integer", wire_field_number=3, wire_type=0),
+                required=True,
+            ),
+        ),
+        sample_request_body_raw=_pb_bytes(1, b"a") + _pb_bytes(1, b"b") + _pb_bytes(4, b"keep"),
+    )
+    out_dir = tmp_path / "bundle"
+    config = ExportConfig(runtime="both")
+    files = export_bundle([spec], out_dir, config)
+    assert files["client.py"].exists() and files["client.ts"].exists()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _CaptureHandler)
+    _CaptureHandler.captured = []
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address[:2]
+        base_url = f"http://{host}:{port}"
+        exported_like = {"dir": out_dir, "specs": [spec], "config": config}
+        result = _run_generated_client(
+            exported_like,
+            runtime_kind,
+            "proto_probe",
+            {"values": ["z"], "delta": -7, "big": "1234567890123456789"},
+            base_url,
+        )
+        assert result["protobuf"][0]["text"] == "ok"
+        assert len(_CaptureHandler.captured) == 1
+        entries = _pb_entries(_CaptureHandler.captured[0])
+        field1 = [entry for entry in entries if entry[0] == 1]
+        assert len(field1) == 1
+        assert field1[0][2] == b"z"
+        field2 = [entry for entry in entries if entry[0] == 2]
+        assert len(field2) == 1
+        assert field2[0][2] == (1 << 64) - 7
+        assert field2[0][3] == 10
+        field3 = [entry for entry in entries if entry[0] == 3]
+        assert len(field3) == 1
+        assert field3[0][2] == 1234567890123456789
+        field4 = [entry for entry in entries if entry[0] == 4]
+        assert len(field4) == 1 and field4[0][2] == b"keep"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("runtime_kind", ["python", "ts"])
+def test_grpc_web_text_segmented_base64_decodes_trailers(
+    tmp_path: Path, runtime_kind: str
+) -> None:
+    payload = _proto_response()
+    data_frame = b"\x00" + len(payload).to_bytes(4, "big") + payload
+    trailer = b"grpc-status: 0\r\ngrpc-message: OK\r\n"
+    trailer_frame = b"\x80" + len(trailer).to_bytes(4, "big") + trailer
+    segmented = base64.b64encode(data_frame) + base64.b64encode(trailer_frame)
+
+    class _GrpcTextHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("content-length", "0"))
+            if length > 0:
+                self.rfile.read(length)
+            body = segmented
+            self.send_response(200)
+            self.send_header("Content-Type", "application/grpc-web-text+proto")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    spec = _minimal_spec(
+        "grpc_text_probe",
+        protocol="grpc-web-text",
+        request_content_type="application/grpc-web-text+proto",
+        response_content_type="application/grpc-web-text+proto",
+        path_template="/probe.Service/Method",
+        params=(),
+    )
+    out_dir = tmp_path / "bundle"
+    config = ExportConfig(runtime="both")
+    export_bundle([spec], out_dir, config)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _GrpcTextHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address[:2]
+        base_url = f"http://{host}:{port}"
+        result = _run_generated_client(
+            {"dir": out_dir, "specs": [spec], "config": config},
+            runtime_kind,
+            "grpc_text_probe",
+            {},
+            base_url,
+        )
+        assert result["grpc_status"] == "0"
+        assert len(result["frames"]) == 2
+        assert result["frames"][1]["trailers"]["grpc-message"] == "OK"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

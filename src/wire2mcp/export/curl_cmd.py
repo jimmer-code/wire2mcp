@@ -1,21 +1,38 @@
 from __future__ import annotations
 
 import json
+import re
 import shlex
 from collections.abc import Sequence
 from typing import Any
-from urllib.parse import quote, urlencode
+from urllib.parse import quote
 
 from wire2mcp.export._common import (
     binding_lookup,
     build_credential_bindings,
+    constant_value,
     dynamic_signature_details,
     effective_tool_name,
+    env_fragment,
     graphql_variable_name,
+    has_request_body,
     is_dynamic_signature,
     protocol_body_content_type,
+    safe_sample_request_body,
+    sanitize_graphql_query,
+    sanitize_path_template,
+    spec_secret_literals,
+)
+from wire2mcp.export.redact import (
+    is_secret_like_text,
+    is_sensitive_param_name,
+    scrub_secret_text,
 )
 from wire2mcp.ir import EndpointSpec, ExportConfig, ParamSpec, SecretBinding
+
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SAFE_DEFAULT_RE = re.compile(r"^[A-Za-z0-9_.@:-]{1,64}$")
+_PLACEHOLDER_RE = re.compile(r"\{([^{}]+)\}")
 
 
 def _first_value(param: ParamSpec) -> Any:
@@ -26,158 +43,475 @@ def _first_value(param: ParamSpec) -> Any:
     return None
 
 
-def _dq_escape(value: str) -> str:
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-    escaped = escaped.replace("`", "\\`")
-    return escaped
+Segment = tuple[str, bool]
 
 
-def _env_expr(env_var: str) -> str:
-    return "${" + env_var + "}"
+def _shell_segments(segments: Sequence[Segment]) -> str:
+    """Build one shell word from literal chunks and ${ENV} expansion tokens.
+
+    Literal chunks are always single-quoted so captured text can never execute
+    command substitutions or split shell words. Only explicit env tokens are
+    rendered as double-quoted variable expansions.
+    """
+
+    rendered: list[str] = []
+    literal_buffer: list[str] = []
+
+    def flush() -> None:
+        if literal_buffer:
+            text = "".join(literal_buffer)
+            literal_buffer.clear()
+            if text:
+                rendered.append(shlex.quote(text))
+
+    for text, is_env in segments:
+        if is_env:
+            flush()
+            base_name = text.split(":", 1)[0]
+            if not _ENV_NAME_RE.match(base_name):
+                continue
+            rendered.append('"${' + text + '}"')
+        else:
+            literal_buffer.append(text)
+    flush()
+    return "".join(rendered) if rendered else "''"
 
 
-def _header_arg(name: str, value: str) -> str:
-    return f'-H {shlex.quote(name + ": " + value)}'
+def _literal(text: str) -> Segment:
+    return (text, False)
 
 
-def _credential_header_arg(param: ParamSpec, env_var: str) -> str:
-    sample = ""
-    if param.example_values:
-        sample = str(param.example_values[0])
-    elif isinstance(param.default_value, str):
-        sample = param.default_value
-    prefix = ""
-    lowered = sample.lower()
-    if lowered.startswith("bearer "):
-        prefix = "Bearer "
-    elif lowered.startswith("basic "):
-        prefix = "Basic "
-    prefix_escaped = _dq_escape(prefix)
-    name_escaped = _dq_escape(param.name)
-    return (
-        f'-H "{name_escaped}: {prefix_escaped}'
-        f'{_env_expr(env_var)}"'
-    )
+def _env(name: str) -> Segment:
+    return (name, True)
 
 
-def _body_json(spec: EndpointSpec) -> str | None:
+def _constant_segments(
+    param: ParamSpec,
+    secrets: Sequence[str],
+) -> list[Segment] | None:
+    value = constant_value(param, secrets)
+    if value is None:
+        return None
+    text = str(value)
+    if is_sensitive_param_name(param.name) or is_secret_like_text(text):
+        return [_literal("<value>")]
+    return [_literal(text)]
+
+
+def _variable_segments(
+    param: ParamSpec,
+    *,
+    sample_values: bool,
+    encode_url: bool,
+) -> list[Segment] | None:
+    value = _first_value(param)
+    if sample_values:
+        if value is None:
+            return None
+        text = str(value)
+        return [_literal(quote(text, safe="") if encode_url else text)]
+    if is_sensitive_param_name(param.name) or (
+        value is not None and is_secret_like_text(str(value))
+    ):
+        return [_literal("<value>")]
+    if value is not None:
+        text = str(value)
+        if _SAFE_DEFAULT_RE.match(text):
+            default_text = quote(text, safe="") if encode_url else text
+            env_name = "WIRE2MCP_ARG_" + env_fragment(param.name)
+            return [_env(f"{env_name}:-{default_text}")]
+    return [_literal("<value>")]
+
+
+def _value_segments(
+    param: ParamSpec,
+    bindings: Sequence[SecretBinding],
+    secrets: Sequence[str],
+    *,
+    sample_values: bool,
+    encode_url: bool = False,
+) -> list[Segment] | None:
+    if param.kind == "credential":
+        env_var = binding_lookup(bindings, param).env_var
+        return [_env(env_var)]
+    if param.kind == "constant":
+        return _constant_segments(param, secrets)
+    if param.kind == "variable":
+        return _variable_segments(param, sample_values=sample_values, encode_url=encode_url)
+    return None
+
+
+def _credential_header_arg(
+    param: ParamSpec,
+    bindings: Sequence[SecretBinding],
+) -> str:
+    binding = binding_lookup(bindings, param)
+    prefix = binding.prefix if binding.prefix in {"Bearer ", "Basic "} else ""
+    if not prefix:
+        sample = _first_value(param)
+        if isinstance(sample, str):
+            lowered = sample.lower()
+            if lowered.startswith("bearer "):
+                prefix = "Bearer "
+            elif lowered.startswith("basic "):
+                prefix = "Basic "
+    segments: list[Segment] = [_literal(f"{param.name}: {prefix}"), _env(binding.env_var)]
+    return "-H " + _shell_segments(segments)
+
+
+def _render_header(name: str, value_segments: Sequence[Segment]) -> str:
+    segments: list[Segment] = [_literal(name + ": "), *value_segments]
+    return "-H " + _shell_segments(segments)
+
+
+def _set_nested_dict(target: dict[str, Any], path: str, value: Any) -> None:
+    parts = path.split(".")
+    cursor = target
+    for part in parts[:-1]:
+        existing = cursor.get(part)
+        if not isinstance(existing, dict):
+            existing = {}
+            cursor[part] = existing
+        cursor = existing
+    cursor[parts[-1]] = value
+
+
+def _request_body_mode(spec: EndpointSpec) -> str | None:
+    protocol = spec.protocol
+    content_type = (spec.request_content_type or "").lower()
+    body_params = [
+        param
+        for param in spec.params
+        if param.location == "body"
+        and param.kind in {"constant", "variable", "credential"}
+    ]
+    if protocol == "graphql" or "graphql" in content_type:
+        return "graphql"
+    if protocol in {"protobuf", "grpc", "grpc-web", "grpc-web-text"}:
+        return "proto"
+    if "protobuf" in content_type or "grpc" in content_type:
+        return "proto"
+    if protocol == "form" or "x-www-form-urlencoded" in content_type:
+        return "form"
+    if protocol == "json" or "json" in content_type:
+        return "json"
+    if protocol == "sse":
+        return "json" if body_params else None
+    if protocol in {"text", "binary"} or content_type.startswith("text/"):
+        return "raw"
+    if body_params:
+        return "json" if (not content_type or "json" in content_type) else "form"
+    if spec.sample_request_body_raw:
+        return "raw"
+    return None
+
+
+def _json_body_template(
+    spec: EndpointSpec,
+    bindings: Sequence[SecretBinding],
+    secrets: Sequence[str],
+    *,
+    sample_values: bool,
+) -> list[Segment] | None:
+    env_values: dict[str, str] = {}
+    marker_index = 0
+
+    def marker_for(value: Any, param: ParamSpec) -> Any:
+        nonlocal marker_index
+        if param.kind == "credential":
+            env_var = binding_lookup(bindings, param).env_var
+            marker = f"__WIRE2MCP_ENV_{marker_index}__"
+            marker_index += 1
+            env_values[marker] = env_var
+            return marker
+        if param.kind == "constant":
+            constant = constant_value(param, secrets)
+            return constant
+        if param.kind == "variable":
+            value = _first_value(param)
+            if sample_values:
+                return value
+            if is_sensitive_param_name(param.name) or (
+                value is not None and is_secret_like_text(str(value))
+            ):
+                return "<value>"
+            if value is not None and _SAFE_DEFAULT_RE.match(str(value)):
+                marker = f"__WIRE2MCP_ENV_{marker_index}__"
+                marker_index += 1
+                env_name = "WIRE2MCP_ARG_" + env_fragment(param.name)
+                env_values[marker] = f"{env_name}:-{value}"
+                return marker
+            return "<value>"
+        return value
+
+    payload: dict[str, Any]
     if spec.protocol == "graphql":
         variables: dict[str, Any] = {}
         for param in spec.params:
-            if param.location != "body" or param.kind not in {"variable", "constant"}:
+            if param.location != "body" or param.kind not in {"constant", "variable", "credential"}:
                 continue
-            if param.kind == "variable" and not param.required and param.default_value is None:
+            if (
+                param.kind == "variable"
+                and not param.required
+                and param.default_value is None
+                and _first_value(param) is None
+            ):
                 continue
-            value = _first_value(param)
-            if value is not None:
-                variables[graphql_variable_name(param.name)] = value
-        payload: dict[str, Any] = {
-            "operationName": spec.graphql_operation,
-            "query": spec.graphql_query or "",
+            if param.kind == "variable" and sample_values and _first_value(param) is None:
+                continue
+            value = marker_for(_first_value(param), param)
+            if value is None and param.kind == "constant":
+                continue
+            name = graphql_variable_name(param.name)
+            if "." in name:
+                _set_nested_dict(variables, name, value)
+            else:
+                variables[name] = value
+        operation_name = spec.graphql_operation
+        payload = {
+            "operationName": operation_name,
+            "query": sanitize_graphql_query(spec),
             "variables": variables,
         }
-        return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
-    if spec.protocol == "json":
-        payload = {}
-        has_body = False
+    else:
+        body: dict[str, Any] = {}
         for param in spec.params:
-            if param.location != "body" or param.kind not in {"variable", "constant"}:
+            if param.location != "body" or param.kind not in {"constant", "variable", "credential"}:
                 continue
-            value = _first_value(param)
-            if value is not None:
-                payload[param.name] = value
-                has_body = True
-        if not has_body:
-            return None
-        return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
-    return None
+            if (
+                param.kind == "variable"
+                and not param.required
+                and param.default_value is None
+                and _first_value(param) is None
+            ):
+                continue
+            if param.kind == "variable" and sample_values and _first_value(param) is None:
+                continue
+            value = marker_for(_first_value(param), param)
+            if value is None and param.kind == "constant":
+                continue
+            if "." in param.name:
+                _set_nested_dict(body, param.name, value)
+            else:
+                body[param.name] = value
+        payload = body
+    serialized = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    if not env_values:
+        return [_literal(serialized)]
+    pattern = re.compile("(" + "|".join(re.escape(marker) for marker in env_values) + ")")
+    segments: list[Segment] = []
+    for part in pattern.split(serialized):
+        if not part:
+            continue
+        if part in env_values:
+            segments.append(_env(env_values[part]))
+        else:
+            segments.append(_literal(part))
+    return segments
+
+
+def _form_body_parts(
+    spec: EndpointSpec,
+    bindings: Sequence[SecretBinding],
+    secrets: Sequence[str],
+    *,
+    sample_values: bool,
+) -> list[list[Segment]]:
+    parts: list[list[Segment]] = []
+    for param in spec.params:
+        if param.location != "body" or param.kind not in {"constant", "variable", "credential"}:
+            continue
+        value_segments = _value_segments(
+            param,
+            bindings,
+            secrets,
+            sample_values=sample_values,
+        )
+        if value_segments is None:
+            continue
+        parts.append([_literal(param.name + "="), *value_segments])
+    return parts
+
+
+def _header_has_content_type(header_names: set[str]) -> bool:
+    return "content-type" in header_names
 
 
 def generate_curl_command(
     spec: EndpointSpec,
     bindings: Sequence[SecretBinding],
     insecure: bool = False,
+    *,
+    sample_values: bool = True,
 ) -> str:
-    path = spec.path_template
+    secrets = spec_secret_literals(spec)
+    path_template = sanitize_path_template(spec)
     for param in spec.params:
-        if param.location != "path":
-            continue
-        placeholder = "{" + param.name + "}"
-        value = _first_value(param)
-        if value is not None:
-            path = path.replace(placeholder, quote(str(value), safe=""))
-    if not path.startswith("/"):
-        path = "/" + path
-    query_pairs: list[tuple[str, str]] = []
-    header_args: list[str] = []
-    cookie_parts: list[str] = []
-    for param in spec.params:
-        if param.location == "query" and param.kind in {"constant", "variable"}:
-            if param.kind == "variable" and not param.required and param.default_value is None:
-                continue
-            value = _first_value(param)
+        if param.location == "path" and param.kind == "constant":
+            placeholder = "{" + param.name + "}"
+            value = constant_value(param, secrets)
             if value is not None:
-                query_pairs.append((param.name, str(value)))
-        elif param.location == "header":
+                path_template = path_template.replace(
+                    placeholder, quote(str(value), safe="")
+                )
+    if not path_template.startswith("/"):
+        path_template = "/" + path_template
+
+    path_segments: list[Segment] = []
+    cursor = 0
+    for match in _PLACEHOLDER_RE.finditer(path_template):
+        if match.start() > cursor:
+            path_segments.append(_literal(path_template[cursor : match.start()]))
+        placeholder_name = match.group(1)
+        param = next((p for p in spec.params if p.name == placeholder_name), None)
+        if param is None:
+            path_segments.append(_literal(match.group(0)))
+        else:
+            value_segments = _value_segments(
+                param,
+                bindings,
+                secrets,
+                sample_values=sample_values,
+                encode_url=True,
+            )
+            if value_segments is None:
+                path_segments.append(_literal("<value>"))
+            else:
+                path_segments.extend(value_segments)
+        cursor = match.end()
+    if cursor < len(path_template):
+        path_segments.append(_literal(path_template[cursor:]))
+    if not path_segments:
+        path_segments = [_literal("/")]
+
+    header_args: list[str] = []
+    header_names: set[str] = set()
+    cookie_parts: list[list[Segment]] = []
+    query_parts: list[list[Segment]] = []
+
+    for param in spec.params:
+        if param.location == "header":
             if param.kind == "constant":
-                value = _first_value(param)
-                if value is not None:
-                    header_args.append(_header_arg(param.name, str(value)))
+                value_segments = _constant_segments(param, secrets)
+                if value_segments is not None:
+                    header_args.append(_render_header(param.name, value_segments))
+                    header_names.add(param.name.lower())
             elif param.kind == "credential":
-                env_var = binding_lookup(bindings, param).env_var
-                header_args.append(_credential_header_arg(param, env_var))
+                header_args.append(_credential_header_arg(param, bindings))
+                header_names.add(param.name.lower())
+            elif param.kind == "variable":
+                value_segments = _variable_segments(
+                    param, sample_values=sample_values, encode_url=False
+                )
+                if value_segments is not None:
+                    header_args.append(_render_header(param.name, value_segments))
+                    header_names.add(param.name.lower())
         elif param.location == "cookie":
             if param.kind == "constant":
-                value = _first_value(param)
-                if value is not None:
-                    cookie_parts.append(f"{param.name}={value}")
+                value_segments = _constant_segments(param, secrets)
+            elif param.kind == "variable":
+                value_segments = _variable_segments(
+                    param, sample_values=sample_values, encode_url=False
+                )
             elif param.kind == "credential":
                 env_var = binding_lookup(bindings, param).env_var
-                cookie_parts.append(f"{param.name}={_env_expr(env_var)}")
-    url = spec.base_url.rstrip("/") + path
-    if query_pairs:
-        url = f"{url}?{urlencode(query_pairs)}"
-    stdin_prefix = ""
+                value_segments = [_env(env_var)]
+            else:
+                value_segments = None
+            if value_segments is not None:
+                cookie_parts.append([_literal(param.name + "="), *value_segments])
+        elif param.location == "query":
+            if param.kind == "constant":
+                constant = constant_value(param, secrets)
+                if constant is None:
+                    continue
+                constant_text = str(constant)
+                if is_sensitive_param_name(param.name) or is_secret_like_text(constant_text):
+                    value_segments = [_literal("<value>")]
+                else:
+                    value_segments = [_literal(quote(constant_text, safe=""))]
+            elif param.kind == "variable":
+                if (
+                    _first_value(param) is None
+                    and not param.required
+                    and param.default_value is None
+                ):
+                    continue
+                value_segments = _variable_segments(
+                    param, sample_values=sample_values, encode_url=True
+                )
+            elif param.kind == "credential":
+                env_var = binding_lookup(bindings, param).env_var
+                value_segments = [_env(env_var)]
+            else:
+                value_segments = None
+            if value_segments is None:
+                continue
+            query_parts.append([_literal(param.name + "="), *value_segments])
+
+    if cookie_parts:
+        cookie_segments: list[Segment] = []
+        for index, part in enumerate(cookie_parts):
+            if index:
+                cookie_segments.append(_literal("; "))
+            cookie_segments.extend(part)
+        header_args.append(_render_header("Cookie", cookie_segments))
+        header_names.add("cookie")
+
+    url_segments: list[Segment] = [
+        _literal(spec.base_url.rstrip("/")),
+        *path_segments,
+    ]
+    if query_parts:
+        url_segments.append(_literal("?"))
+        for index, part in enumerate(query_parts):
+            if index:
+                url_segments.append(_literal("&"))
+            url_segments.extend(part)
+    url_word = _shell_segments(url_segments)
+
     parts = ["curl", "-sS", "--http2"]
     if insecure:
         parts.append("--insecure")
-    parts.extend(["-X", shlex.quote(spec.method.upper()), shlex.quote(url)])
+    parts.extend(["-X", shlex.quote(spec.method.upper()), url_word])
     parts.extend(header_args)
-    if cookie_parts:
-        cookie_header = "; ".join(cookie_parts)
-        if "${" in cookie_header:
-            # Keep environment expansion active inside a double-quoted shell argument.
-            escaped = cookie_header.replace("\\", "\\\\").replace('"', '\\"')
-            parts.append(f'-H "Cookie: {escaped}"')
-        else:
-            parts.append(_header_arg("Cookie", cookie_header))
-    body_json = _body_json(spec)
-    if body_json is not None:
-        content_type = protocol_body_content_type(spec.protocol, spec.request_content_type)
-        if not any("content-type" in arg.lower() for arg in header_args):
-            parts.append(_header_arg("Content-Type", content_type))
-        parts.append("--data " + shlex.quote(body_json))
-    elif spec.protocol in {"protobuf", "grpc", "grpc-web", "grpc-web-text"}:
-        content_type = protocol_body_content_type(spec.protocol, spec.request_content_type)
-        if not any("content-type" in arg.lower() for arg in header_args):
-            parts.append(_header_arg("Content-Type", content_type))
-        raw_body = spec.sample_request_body_raw
+
+    stdin_prefix = ""
+    body_mode = _request_body_mode(spec) if has_request_body(spec) else None
+    if body_mode in {"graphql", "json"}:
+        body_segments = _json_body_template(
+            spec, bindings, secrets, sample_values=sample_values
+        )
+        content_type = spec.request_content_type or "application/json"
+        if not _header_has_content_type(header_names):
+            parts.append(_render_header("Content-Type", [_literal(content_type)]))
+        if body_segments is not None:
+            parts.append("--data " + _shell_segments(body_segments))
+    elif body_mode == "form":
+        content_type = (
+            spec.request_content_type
+            or protocol_body_content_type(spec.protocol, spec.request_content_type)
+            or "application/x-www-form-urlencoded"
+        )
+        if not _header_has_content_type(header_names):
+            parts.append(_render_header("Content-Type", [_literal(content_type)]))
+        for part in _form_body_parts(
+            spec, bindings, secrets, sample_values=sample_values
+        ):
+            parts.append("--data-urlencode " + _shell_segments(part))
+    elif body_mode in {"proto", "raw"}:
+        content_type = (
+            spec.request_content_type
+            or protocol_body_content_type(spec.protocol, spec.request_content_type)
+        )
+        if content_type and not _header_has_content_type(header_names):
+            parts.append(_render_header("Content-Type", [_literal(content_type)]))
+        raw_body = safe_sample_request_body(spec)
         if raw_body:
             escaped = "".join(f"\\x{byte:02x}" for byte in raw_body)
             stdin_prefix = "printf '%b' " + shlex.quote(escaped) + " | "
             parts.append("--data-binary @-")
-    elif spec.protocol == "form":
-        content_type = protocol_body_content_type(spec.protocol, spec.request_content_type)
-        if not any("content-type" in arg.lower() for arg in header_args):
-            parts.append(_header_arg("Content-Type", content_type))
-        for param in spec.params:
-            if param.location != "body" or param.kind not in {"variable", "constant"}:
-                continue
-            value = _first_value(param)
-            if value is not None:
-                parts.append(
-                    "--data-urlencode " + shlex.quote(f"{param.name}={value}")
-                )
+
     command = " ".join(parts)
     return stdin_prefix + command if stdin_prefix else command
 
@@ -201,9 +535,15 @@ def generate_curl_commands(specs: Sequence[EndpointSpec], config: ExportConfig) 
         tool_name = effective_tool_name(spec, config)
         lines.append("")
         lines.append(f"# tool: {tool_name}")
-        lines.append(f"# endpoint: {spec.method.upper()} {spec.base_url.rstrip('/')}{spec.path_template}")
+        safe_path = sanitize_path_template(spec)
+        lines.append(
+            f"# endpoint: {spec.method.upper()} {spec.base_url.rstrip('/')}{safe_path}"
+        )
         if is_dynamic_signature(spec):
-            reason = dynamic_signature_details(spec).replace("\n", " ").replace("\r", " ")
+            reason = scrub_secret_text(
+                dynamic_signature_details(spec).replace("\n", " ").replace("\r", " "),
+                spec_secret_literals(spec),
+            )
             lines.append(
                 f"# WARNING: {tool_name} requires a dynamic request signature: {reason}"
             )
@@ -226,5 +566,12 @@ def generate_curl_commands(specs: Sequence[EndpointSpec], config: ExportConfig) 
         if missing:
             lines.append("# variable parameters need values before replay: " + ", ".join(missing))
         relevant = list(per_spec_bindings[spec_index].values())
-        lines.append(generate_curl_command(spec, relevant, insecure=insecure))
+        lines.append(
+            generate_curl_command(
+                spec,
+                relevant,
+                insecure=insecure,
+                sample_values=False,
+            )
+        )
     return "\n".join(lines) + "\n"
