@@ -66,7 +66,7 @@ _TOKEN_PREFIXES = (
     "npm_",
 )
 _ENV_ZONE_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+){1,4}$")
-_TOKEN_CHARS_RE = re.compile(r"^[A-Za-z0-9._~+=\-]+$")
+_TOKEN_CHARS_RE = re.compile(r"^[A-Za-z0-9._~+=\-%/:]+$")
 _SIGNATURE_TERMS = ("signature", "timestamp", "nonce", "hmac")
 _SENSITIVE_NAME_TOKENS = {
     "token",
@@ -214,7 +214,17 @@ def _is_credential_header(name: str, values: list[str]) -> bool:
 
 
 def _is_credential_cookie(name: str, values: list[str]) -> bool:
-    return _is_credential_param(name, values)
+    if _is_credential_param(name, values):
+        return True
+    for value in values:
+        stripped = value.strip()
+        if (
+            len(stripped) >= 16
+            and not _ENV_ZONE_RE.fullmatch(stripped.lower())
+            and _shannon_entropy(stripped) >= 3.4
+        ):
+            return True
+    return False
 
 
 def _is_signature_name(name: str) -> bool:

@@ -1453,3 +1453,23 @@ def test_grpc_and_protobuf_mutation_detection_checks_method_prefix_only() -> Non
     ):
         assert is_mutating_request("POST", "grpc-web", path) is False, path
         assert is_mutating_request("POST", "protobuf", path) is False, path
+
+
+def test_url_encoded_high_entropy_cookie_is_classified_as_credential() -> None:
+    flow = _make_flow(
+        path="/api/yunQuoteCount.ajax",
+        method="POST",
+        headers=(("content-type", "application/json;charset=UTF-8"),),
+        cookies=(
+            ("_hqew_uen", "u%3D849201%26t%3D9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b"),
+            ("Hm_lvt_9c14e7a660000edd280005fedf9fec5c", "1798178300"),
+        ),
+        body_bytes=b'{"keyword":"LM358"}',
+        response_body=b'{"code":200,"data":true}',
+    )
+    cluster = _make_cluster([flow])
+    report = ablate_cluster(cluster, live=False)
+    assert "Hm_lvt_9c14e7a660000edd280005fedf9fec5c" in report.dropped_atoms
+    params = {p.name: p for p in classify_cluster_params(cluster, report)}
+    assert params["_hqew_uen"].kind == "credential"
+    assert params["content-type"].kind == "constant"

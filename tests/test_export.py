@@ -2659,3 +2659,12 @@ def test_graphql_inline_camelcase_pin_pass_and_numeric_pin_are_scrubbed(
         text = files[name].read_text(encoding="utf-8")
         assert "83920175" not in text, name
         assert "zebra-hunter" not in text, name
+
+
+def test_mime_with_charset_and_baidu_analytics_cookie_name_do_not_false_positive() -> None:
+    from wire2mcp.export.redact import looks_like_secret_token
+
+    assert looks_like_secret_token("application/json;charset=UTF-8") is False
+    assert looks_like_secret_token("text/html;charset=UTF-8") is False
+    assert looks_like_secret_token("Hm_lvt_9c14e7a660000edd280005fedf9fec5c") is False
+    assert looks_like_secret_token("Hm_lpvt_9c14e7a660000edd280005fedf9fec5c") is False

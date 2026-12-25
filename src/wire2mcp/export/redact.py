@@ -102,7 +102,10 @@ _ENV_VAR_RE = re.compile(r"^(?:WIRE2MCP_[A-Z0-9_]+|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+
 _ENV_EXPR_RE = re.compile(
     r"^WIRE2MCP_[A-Z0-9_]+(?::[-?][A-Za-z0-9_.@:%+\-]+)?$"
 )
-_MIME_RE = re.compile(r"^[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+$")
+_MIME_RE = re.compile(
+    r"^[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+(?:;\s*[A-Za-z0-9_.-]+=[A-Za-z0-9_.-]+)*$"
+)
+_ANALYTICS_COOKIE_NAME_RE = re.compile(r"^(?:Hm_(?:lvt|lpvt|up)_[0-9a-f]{32}|_ga_[A-Z0-9]{8,})$")
 _HEADER_NAME_RE = re.compile(r"^[a-z]+(?:-[a-z]+)+$")
 _SIMPLE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _DOTTED_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$")
@@ -239,7 +242,7 @@ def looks_like_secret_token(token: str) -> bool:
         return False
     if _ENV_VAR_RE.match(token) or "__WIRE2MCP_" in token:
         return False
-    if _MIME_RE.match(token):
+    if _MIME_RE.match(token) or _ANALYTICS_COOKIE_NAME_RE.match(token):
         return False
     if _HEADER_NAME_RE.match(token):
         return False

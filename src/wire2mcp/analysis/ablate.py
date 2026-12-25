@@ -66,7 +66,21 @@ _ANALYTICS_NOISE_COOKIES = {
     "_ga",
     "_gid",
     "_fbp",
+    "hmaccount",
 }
+_ANALYTICS_NOISE_COOKIE_PREFIXES = (
+    "_ga_",
+    "hm_lvt_",
+    "hm_lpvt_",
+    "hm_up_",
+)
+
+
+def _is_universal_noise_atom(atom: str) -> bool:
+    lower = atom.lower()
+    if lower in _BROWSER_NOISE_HEADERS or lower in _ANALYTICS_NOISE_COOKIES:
+        return True
+    return lower.startswith(_ANALYTICS_NOISE_COOKIE_PREFIXES)
 
 _SIGNATURE_TERMS = (
     "signature",
@@ -498,7 +512,7 @@ def _noise_filtered_atoms(atoms: list[str]) -> tuple[list[str], list[str]]:
     noise = [
         atom
         for atom in atoms
-        if atom in _BROWSER_NOISE_HEADERS or atom in _ANALYTICS_NOISE_COOKIES
+        if _is_universal_noise_atom(atom)
     ]
     kept = [atom for atom in atoms if atom not in noise]
     return kept, noise
@@ -883,7 +897,7 @@ def ablate_cluster(
     noise_drop = [
         atom
         for atom in active_rep
-        if atom in _BROWSER_NOISE_HEADERS or atom in _ANALYTICS_NOISE_COOKIES
+        if _is_universal_noise_atom(atom)
     ]
     if noise_drop:
         reduced = frozenset(atom for atom in active_rep if atom not in noise_drop)
