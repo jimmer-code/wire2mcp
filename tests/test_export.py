@@ -2613,3 +2613,49 @@ def test_commands_sh_url_query_and_json_credential_encoding(tmp_path: Path) -> N
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_graphql_inline_camelcase_pin_pass_and_numeric_pin_are_scrubbed(
+    tmp_path: Path,
+) -> None:
+    from wire2mcp.export.redact import scrub_secret_text
+
+    query = (
+        'mutation L { l(userPin: "83920175", newPass: "zebra-hunter", pin: 83920175) { ok } }'
+    )
+    findings = scan_for_leaked_secrets(query)
+    assert len(findings) >= 3, findings
+    scrubbed = scrub_secret_text(query)
+    assert "83920175" not in scrubbed
+    assert "zebra-hunter" not in scrubbed
+
+    gql_spec = EndpointSpec(
+        endpoint_id="gql-inline-camel",
+        tool_name="graphql_login_camel",
+        description="GraphQL mutation with inline camelCase secrets",
+        method="POST",
+        base_url="http://127.0.0.1:9999",
+        path_template="/api/v2/graphql",
+        protocol="graphql",
+        request_content_type="application/json",
+        response_content_type="application/json",
+        graphql_operation="L",
+        graphql_query=query,
+        params=(),
+        request_schema=None,
+        response_schema=None,
+        response_projection=(),
+        ablation=_ablation(),
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        ),
+    )
+    out_dir = tmp_path / "camel_gql_bundle"
+    files = export_bundle([gql_spec], out_dir, ExportConfig(runtime="both"))
+    for name in ("client.py", "client.ts", "commands.sh", "mcp_server.py", "mcp_server.ts"):
+        text = files[name].read_text(encoding="utf-8")
+        assert "83920175" not in text, name
+        assert "zebra-hunter" not in text, name

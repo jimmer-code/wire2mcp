@@ -201,8 +201,11 @@ def is_mutating_request(
         if protocol == "graphql":
             return graphql_op_type != "query"
         if protocol in ("protobuf", "grpc", "grpc-web", "grpc-web-text"):
-            haystack = f"{path} {graphql_operation or ''}".lower()
-            return not any(token in haystack for token in _READ_LIKE_PATH_TOKENS)
+            method_segment = path.rstrip("/").rsplit("/", 1)[-1]
+            rpc_name = method_segment.rsplit(".", 1)[-1]
+            spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", rpc_name)
+            tokens = [token for token in re.split(r"[^a-z0-9]+", spaced.lower()) if token]
+            return not (bool(tokens) and tokens[0] in _READ_LIKE_PATH_TOKENS)
         return True
     return True
 

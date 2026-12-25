@@ -31,12 +31,67 @@ _SECRET_PREFIX_RE = re.compile(
     r"(?:sk_live_|sk_test_|github_pat_|rpc_sec_|ghp_|gho_|tok_|w2m_|xoxb-|xoxp-|AKIA)"
     r"[A-Za-z0-9_\-/+=.]{6,}"
 )
-_KEY_VALUE_SECRET_RE = re.compile(
-    r"(?i)(?P<key>(?:client_secret|refresh_token|access_token|auth_token|private_key|"
-    r"session_token|api[_-]?key|apikey|password|passwd|passcode|passphrase|pwd|"
-    r"secret|token|authorization|(?<![A-Za-z])(?:pass|pin)(?![A-Za-z])))"
+_INLINE_SECRET_KEY_TOKENS = {
+    "password",
+    "passwd",
+    "passcode",
+    "passphrase",
+    "pass",
+    "pwd",
+    "pin",
+    "secret",
+    "token",
+    "apikey",
+    "authorization",
+}
+_INLINE_SECRET_KEY_COMPOUNDS = {
+    "client_secret",
+    "refresh_token",
+    "access_token",
+    "auth_token",
+    "private_key",
+    "session_token",
+    "api_key",
+    "access_key",
+}
+_GENERIC_KV_QUOTED_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?P<key>[A-Za-z_][A-Za-z0-9_-]{1,63})"
     r"[\"'`]?\]?\s*(?P<sep>[:=])\s*(?P<quote>[\"'`])(?P<value>[^\"'`\n\r]+)(?P=quote)"
 )
+_GENERIC_KV_NUMERIC_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?P<key>[A-Za-z_][A-Za-z0-9_-]{1,63})"
+    r"\s*(?P<sep>[:=])\s*(?P<value>[0-9]{4,})\b"
+)
+
+
+def _name_tokens(name: str) -> list[str]:
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
+    return [token for token in re.split(r"[^a-z0-9]+", spaced.lower()) if token]
+
+
+def _is_inline_secret_key(key: str) -> bool:
+    tokens = _name_tokens(key)
+    if not tokens:
+        return False
+    if any(token in _INLINE_SECRET_KEY_TOKENS for token in tokens):
+        return True
+    joined = "_".join(tokens)
+    return any(compound in joined for compound in _INLINE_SECRET_KEY_COMPOUNDS)
+
+
+def _iter_inline_secret_matches(text: str) -> list[tuple[int, str, str]]:
+    found: list[tuple[int, str, str]] = []
+    for match in _GENERIC_KV_QUOTED_RE.finditer(text):
+        key = match.group("key")
+        value = match.group("value")
+        if _is_inline_secret_key(key) and not is_placeholder_secret_value(value):
+            found.append((match.start(), key, value))
+    for match in _GENERIC_KV_NUMERIC_RE.finditer(text):
+        key = match.group("key")
+        value = match.group("value")
+        if _is_inline_secret_key(key) and not is_placeholder_secret_value(value):
+            found.append((match.start(), key, value))
+    return found
 _SENSITIVE_NAME_RE = re.compile(
     r"(?i)(?:password|passwd|passcode|passphrase|secret|token|api[_-]?key|apikey|"
     r"authorization|credential|private[_-]?key|access[_-]?key|session(?:[_-]?id)?|cookie|"
@@ -227,10 +282,8 @@ def is_secret_like_text(value: str) -> bool:
         return False
     if has_secret_prefix(value):
         return True
-    if _KEY_VALUE_SECRET_RE.search(value):
-        for match in _KEY_VALUE_SECRET_RE.finditer(value):
-            if not is_placeholder_secret_value(match.group("value")):
-                return True
+    if _iter_inline_secret_matches(value):
+        return True
     for match in _CANDIDATE_RE.finditer(value):
         token = match.group(1).rstrip(".:")
         if _token_has_secret(token):
@@ -442,12 +495,8 @@ def scan_for_leaked_secrets(
             )
             break
     findings.extend(_cookie_header_findings(text))
-    for match in _KEY_VALUE_SECRET_RE.finditer(text):
-        value = match.group("value")
-        if not is_placeholder_secret_value(value):
-            findings.append(
-                f"hardcoded {match.group('key')} literal at offset {match.start()}"
-            )
+    for offset, key, _value in _iter_inline_secret_matches(text):
+        findings.append(f"hardcoded {key} literal at offset {offset}")
     for match in _SECRET_PREFIX_RE.finditer(text):
         if is_secret_prefixed_token(match.group(0)):
             findings.append(
@@ -513,16 +562,25 @@ def scrub_secret_text(text: str, secrets: Sequence[str] = ()) -> str:
         for variant in _literal_variants(secret):
             if variant and variant in cleaned:
                 cleaned = cleaned.replace(variant, "<redacted>")
-    def _replace_kv(match: re.Match[str]) -> str:
+    def _replace_kv_quoted(match: re.Match[str]) -> str:
+        key = match.group("key")
         value = match.group("value")
-        if is_placeholder_secret_value(value):
+        if not _is_inline_secret_key(key) or is_placeholder_secret_value(value):
             return match.group(0)
         return (
-            f"{match.group('key')}{match.group('sep')}"
+            f"{key}{match.group('sep')}"
             f"{match.group('quote')}<redacted>{match.group('quote')}"
         )
 
-    cleaned = _KEY_VALUE_SECRET_RE.sub(_replace_kv, cleaned)
+    def _replace_kv_numeric(match: re.Match[str]) -> str:
+        key = match.group("key")
+        value = match.group("value")
+        if not _is_inline_secret_key(key) or is_placeholder_secret_value(value):
+            return match.group(0)
+        return f"{key}{match.group('sep')}<redacted>"
+
+    cleaned = _GENERIC_KV_QUOTED_RE.sub(_replace_kv_quoted, cleaned)
+    cleaned = _GENERIC_KV_NUMERIC_RE.sub(_replace_kv_numeric, cleaned)
 
     def _replace_prefix(match: re.Match[str]) -> str:
         if is_secret_prefixed_token(match.group(0)):

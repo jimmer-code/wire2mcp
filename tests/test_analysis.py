@@ -1431,3 +1431,25 @@ def test_short_credential_names_classified_and_never_enum() -> None:
     for name in ("pass", "pwd", "pin", "password", "api_key", "client_secret"):
         assert schema.properties[name].enum == (), name
     assert schema.properties["mode"].enum == ("fast", "slow")
+
+
+def test_grpc_and_protobuf_mutation_detection_checks_method_prefix_only() -> None:
+    from wire2mcp.analysis.ablate import is_mutating_request
+
+    for path in (
+        "/shop.PlaylistService/DeletePlaylist",
+        "/bank.BudgetService/Transfer",
+        "/ads.TargetService/DeleteTarget",
+        "/shop.UserService/DeleteUser",
+    ):
+        assert is_mutating_request("POST", "grpc-web", path) is True, path
+        assert is_mutating_request("POST", "protobuf", path) is True, path
+
+    for path in (
+        "/api/v2/rpc/telemetry.v1.QueryMetrics",
+        "/telemetry.v1.TelemetryService/QueryMetrics",
+        "/shop.UserService/GetUser",
+        "/shop.PlaylistService/ListTracks",
+    ):
+        assert is_mutating_request("POST", "grpc-web", path) is False, path
+        assert is_mutating_request("POST", "protobuf", path) is False, path
