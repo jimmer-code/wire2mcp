@@ -1,0 +1,63 @@
+syntax = "proto3";
+
+package telemetry.v1;
+
+enum AggregationMode {
+  AGGREGATION_UNSPECIFIED = 0;
+  AGGREGATION_AVG = 1;
+  AGGREGATION_P95 = 2;
+  AGGREGATION_MAX = 3;
+}
+
+message TimeRange {
+  int64 start_epoch_ms = 1;
+  int64 end_epoch_ms = 2;
+  bool include_boundary = 3;
+}
+
+message TagFilter {
+  string key = 1;
+  string value = 2;
+  bool negated = 3;
+}
+
+message FilterSpec {
+  TimeRange window = 1;
+  sint32 timezone_offset_min = 2;
+  repeated TagFilter tags = 3;
+}
+
+message QueryMetricsRequest {
+  string service_name = 1;
+  string region = 2;
+  int32 limit = 3;
+  AggregationMode mode = 4;
+  FilterSpec filter = 5;
+  bytes opaque_cursor = 6;
+  repeated int32 bucket_ids = 7 [packed = true];
+  double sampling_rate = 8;
+  float min_score = 9;
+  fixed64 trace_seed = 10;
+  fixed32 shard_hash = 11;
+  map<string, string> labels = 12;
+  // Opaque/rare fields used to test lossless unknown-field round-trip preservation
+  bytes internal_routing_blob = 99;
+  uint64 client_build_rev = 100;
+}
+
+message MetricPoint {
+  int64 timestamp_ms = 1;
+  double value = 2;
+  string unit = 3;
+}
+
+message QueryMetricsResponse {
+  string service_name = 1;
+  string region = 2;
+  int32 returned_count = 3;
+  repeated MetricPoint points = 4;
+  bytes next_cursor = 5;
+  string trace_id = 6;
+  int64 server_time_ms = 7;
+  uint64 echoed_build_rev = 100;
+}

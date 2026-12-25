@@ -1,0 +1,66 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wire2mcp"
+version = "0.1.0"
+description = "Minimal local traffic capture to clean code and secure MCP server reverse-engineering instrument"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx[http2,socks]>=0.28.0",
+    "rich>=13.9.0",
+    "textual>=1.0.0",
+]
+
+[project.optional-dependencies]
+tls = [
+    "curl-cffi>=0.10.0",
+]
+mcp = [
+    "mcp>=1.2.0",
+]
+all = [
+    "curl-cffi>=0.10.0",
+    "mcp>=1.2.0",
+]
+
+[project.scripts]
+wire2mcp = "wire2mcp.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+    "ruff>=0.9.0",
+    "pyright>=1.1.390",
+    "starlette>=0.46.0",
+    "hypercorn>=0.17.3",
+    "protobuf>=5.29.0",
+    "cryptography>=44.0.0",
+    "curl-cffi>=0.10.0",
+    "mcp>=1.2.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/wire2mcp"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+include = ["src/wire2mcp"]
+exclude = ["tests/target_server/proto/telemetry_pb2.py"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
