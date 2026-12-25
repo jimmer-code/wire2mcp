@@ -1,0 +1,114 @@
+# wire2mcp
+
+[![CI](https://github.com/jimmer-code/wire2mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/jimmer-code/wire2mcp/actions/workflows/ci.yml)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
+[English](README.md)
+
+`wire2mcp` 是一款纯本地运行的抓包逆向命令行与终端 UI 仪器。它把捕获的原始 HTTP/1.1 与 HTTP/2 流量，自动提纯为最小可复现请求、结构化 Schema、干净的 Python / TypeScript / `curl` 代码以及安全的 stdio MCP Server。
+
+## 核心架构
+
+```mermaid
+flowchart LR
+    A["流量摄入 (.har, .mitm, mitmdump)"] --> B["Canonical Flow IR"]
+    B --> C["噪音过滤与多样本聚类"]
+    C --> D["实证消融 (QuickXplain + TLS JA3)"]
+    D --> E["参数分类与多样本 Schema"]
+    E --> F["导出 (Python, TypeScript, curl, MCP)"]
+    F --> G["凭据泄漏扫描与隔离回放验证"]
+```
+
+- **统一无损 IR（`src/wire2mcp/ir.py`）**：保留原始字节、HTTP/2 伪头、Cookie、时序与协议解码视图，解耦上游摄入与下游导出。
+- **零重依赖摄入（`src/wire2mcp/ingest/`）**：支持 HAR 1.2（按 `latin-1` 无损还原二进制请求体）、零依赖纯 Python `tnetstring` 读取 `.mitm`，以及子进程调用 `mitmdump` 实时抓包。
+- **实证消融引擎（`src/wire2mcp/analysis/`）**：通过两次相同 live 回放自动发现响应易变字段（如 `trace_id`/`server_time`），先做 1 次通用浏览器噪音实证预筛，再用 `QuickXplain` 二分在 $O(K \log(N/K))$ 次探测内求得极小必需参数集。
+- **TLS 指纹自动诊断**：默认用 `httpx`（HTTP/2）回放，遇到 TLS 握手拒连或 WAF 403 拦截时自动用 `curl_cffi`（`impersonate="chrome"`）复测诊断，并在导出时自动选择正确引擎。
+- **无 `.proto` Protobuf 与 gRPC-Web**：内置纯 Python Wire Format 递归编解码器，保留未知字段实现比特级无损重编码，并标注类型歧义；支持 5 字节帧、`gzip` 与分段 base64 trailer。
+- **双运行时 MCP 导出与安全门禁**：同时支持导出 Python（PEP 723 `uv run`）与零依赖 TypeScript（Node 24 / `tsx`）标准 MCP Server，所有凭据仅从环境变量注入，导出前自动执行全编码凭据泄漏扫描。
+
+## 支持协议
+
+| 协议 | 请求解码 | 响应解码 | 说明 |
+| --- | --- | --- | --- |
+| HTTP/1.1 & HTTP/2 JSON | 支持 | 支持 | 自动解压 `gzip`/`deflate`，多样本合并可选、可空与枚举字段 |
+| Form 表单 | 支持 | 支持 | 保留字段并隔离敏感参数 |
+| GraphQL POST | 支持 | 支持 | 同路径按 `operationName` 自动拆分，推断 `readOnlyHint` |
+| SSE (`text/event-stream`) | 任意 HTTP 请求 | 支持 | 解析 `id`、`event`、多行 `data`、`retry` 与 JSON 帧 |
+| 无 `.proto` Protobuf | 支持 | 支持 | 递归解码、歧义标注、未知字段无损保留 |
+| gRPC / gRPC-Web / gRPC-Web-Text | 支持 | 支持 | 5 字节长度前缀帧、gzip、`0x80` trailer 与分段 base64 |
+
+## 安装与快速开始
+
+环境要求：Python 3.12+ 与 [uv](https://docs.astral.sh/uv/)；如需校验并运行导出的 TypeScript 产物，另需 Node.js 24+ 与 `tsc`。
+
+```bash
+git clone https://github.com/jimmer-code/wire2mcp.git
+cd wire2mcp
+uv sync --all-extras
+```
+
+1. 离线查看抓包中的接口（绝不向目标发请求）：
+
+```bash
+uv run wire2mcp inspect tests/fixtures/dirty_session.mitm
+```
+
+2. 打开终端交互工作台（TUI）检视参数分类、Schema 与导出预览：
+
+```bash
+uv run wire2mcp tui tests/fixtures/dirty_session.mitm --no-live
+```
+
+3. 导出 Python、TypeScript、`curl` 与双运行时 MCP Server：
+
+```bash
+uv run wire2mcp export session.har -o ./out --runtime both
+```
+
+4. 在 AI 客户端中接入导出的 MCP Server（凭据通过 `.env.example` 对应的环境变量注入）：
+
+```json
+{
+  "mcpServers": {
+    "my-api": {
+      "command": "uv",
+      "args": ["run", "/绝对路径/out/mcp_server.py"],
+      "env": {
+        "WIRE2MCP_COOKIE_W2M_SESS": "你的会话凭据"
+      }
+    }
+  }
+}
+```
+
+## 动态签名钩子
+
+当实证回放识别到防重放或动态签名保护（时间戳过期、单次 nonce、HMAC 校验失败）时，导出代码会显式标注原因并暴露代码内 `SignerHook` 与外部命令钩子：
+
+```bash
+export WIRE2MCP_SIGNER_CMD="python3 ./sign_request.py"
+```
+
+每次请求前，客户端会把包含 `method`、`url`、`headers`、`body`、`body_base64` 的 JSON 写入脚本的 `stdin`，并读取脚本 `stdout` 返回的签名后字段。
+
+## 安全与写操作保护
+
+- `wire2mcp inspect` 强制离线运行，不发送任何网络请求。
+- `ablate`、`export --verify`、`verify` 默认跳过 `DELETE`/`PUT`/`PATCH`、变更型 `POST`、GraphQL `mutation` 与写操作 gRPC 方法的实时回放，除非显式传入 `--allow-mutations`。
+- 凭据覆盖 Header、Cookie、URL Path、Query、JSON/Form Body、GraphQL 内联字面量与 Protobuf 字段，绝不写入源码或 MCP `tools/list` Schema。
+- `commands.sh` 对捕获字面量做单引号防注入隔离，Query 凭据走 `curl --url-query`，JSON 凭据通过内置纯 bash 转义函数安全编码。
+
+## 开发与测试
+
+仓库内置 4 端口对抗性测试靶场（`tests/target_server/server.py`）与真实脏流量样本（`tests/fixtures/`）：
+
+```bash
+uv run ruff check src/wire2mcp tests/
+uv run pyright src/wire2mcp
+uv run pytest -v
+```
+
+## 开源协议
+
+MIT，详见 [LICENSE](LICENSE)。

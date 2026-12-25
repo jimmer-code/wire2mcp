@@ -5,14 +5,31 @@ build-backend = "hatchling.build"
 [project]
 name = "wire2mcp"
 version = "0.1.0"
-description = "Minimal local traffic capture to clean code and secure MCP server reverse-engineering instrument"
+description = "Local traffic capture to clean Python, TypeScript, curl, and secure MCP server reverse-engineering instrument"
 readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Jimmer" }]
+keywords = ["mcp", "reverse-engineering", "har", "mitmproxy", "protobuf", "grpc-web", "http2", "cli", "tui"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Internet :: WWW/HTTP",
+    "Topic :: Software Development :: Code Generators",
+]
 requires-python = ">=3.12"
 dependencies = [
     "httpx[http2,socks]>=0.28.0",
     "rich>=13.9.0",
     "textual>=1.0.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/jimmer-code/wire2mcp"
+Repository = "https://github.com/jimmer-code/wire2mcp"
+Issues = "https://github.com/jimmer-code/wire2mcp/issues"
 
 [project.optional-dependencies]
 tls = [

@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Node.js 24 and TypeScript
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install global TypeScript compiler
+        run: npm install -g typescript
+
+      - name: Sync Python dependencies
+        run: uv sync --all-extras
+
+      - name: Lint with ruff
+        run: uv run ruff check src/wire2mcp tests/
+
+      - name: Type-check with pyright
+        run: uv run pyright src/wire2mcp
+
+      - name: Run full test suite and mechanical acceptance gates
+        run: uv run pytest -v
