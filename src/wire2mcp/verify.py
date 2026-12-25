@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
 
+from wire2mcp.analysis.ablate import SKIP_MUTATION_NOTE, is_mutating_request
 from wire2mcp.analysis.equivalence import bodies_equivalent
 from wire2mcp.codecs import decode_body
 from wire2mcp.export import (
@@ -57,6 +58,19 @@ def _is_dynamic_signature(spec: EndpointSpec) -> bool:
     if spec.ablation.signature.is_dynamic_signature:
         return True
     return any(param.kind == "dynamic_signature" for param in spec.params)
+
+
+def _is_mutating_spec(spec: EndpointSpec) -> bool:
+    graphql_op_type: str | None = None
+    if spec.protocol == "graphql":
+        graphql_op_type = "query" if spec.annotations.read_only_hint else "mutation"
+    return is_mutating_request(
+        spec.method,
+        spec.protocol,
+        spec.path_template,
+        graphql_op_type=graphql_op_type,
+        graphql_operation=spec.graphql_operation,
+    )
 
 
 def _is_loopback_url(url: str) -> bool:
@@ -217,7 +231,10 @@ def _payload_from_client_output(
 
     protocol = spec.protocol
     if protocol in {"json", "graphql", "form"}:
-        if output is None or output == "" or output == {} or output == []:
+        if output is None:
+            _baseline_status, baseline = _baseline_payload(spec)
+            if baseline.protocol in {"json", "graphql"} and baseline.raw.strip() == b"null":
+                return None, _json_body(None)
             return None
         return None, _json_body(output)
     if protocol == "sse":
@@ -635,6 +652,8 @@ def _verify_mcp_server(
     env: Mapping[str, str],
     *,
     timeout: float,
+    live: bool = True,
+    allow_mutations: bool = False,
 ) -> tuple[list[ArtifactCheck], list[ArtifactCheck]]:
     replay_checks: list[ArtifactCheck] = []
     leak_checks: list[ArtifactCheck] = []
@@ -643,7 +662,18 @@ def _verify_mcp_server(
         for index, spec in enumerate(specs)
         if not _is_dynamic_signature(spec)
     ]
-    payload, id_to_tool = _mcp_payload(non_dynamic_names, args_by_spec_name)
+    replay_names: list[str] = []
+    skipped_names: list[str] = []
+    if live:
+        for index, spec in enumerate(specs):
+            if _is_dynamic_signature(spec):
+                continue
+            name = effective_names[index]
+            if not allow_mutations and _is_mutating_spec(spec):
+                skipped_names.append(name)
+            else:
+                replay_names.append(name)
+    payload, id_to_tool = _mcp_payload(replay_names, args_by_spec_name)
     command = _mcp_server_command(server_path)
     try:
         result = _run(
@@ -850,6 +880,10 @@ def _verify_mcp_server(
         replay_checks.append(
             ArtifactCheck(server_name, tool_name, passed, detail)
         )
+    for tool_name in skipped_names:
+        replay_checks.append(
+            ArtifactCheck(server_name, tool_name, True, SKIP_MUTATION_NOTE)
+        )
     return replay_checks, leak_checks
 
 
@@ -859,6 +893,8 @@ def verify_exported_bundle(
     *,
     insecure: bool = False,
     timeout: float = 15.0,
+    allow_mutations: bool = False,
+    live: bool = True,
 ) -> VerifyReport:
     """Run toolchain, secret-leak, and live replay equivalence gates on an exported bundle."""
 
@@ -912,7 +948,16 @@ def verify_exported_bundle(
     for index, spec in enumerate(spec_list):
         if _is_dynamic_signature(spec):
             continue
+        if not live:
+            continue
         tool_name = effective_names[index]
+        if not allow_mutations and _is_mutating_spec(spec):
+            for target in ("client.py", "client.ts", "commands.sh"):
+                if (directory / target).exists():
+                    replay_checks.append(
+                        ArtifactCheck(target, tool_name, True, SKIP_MUTATION_NOTE)
+                    )
+            continue
         args = _sample_args(spec)
 
         if (directory / "client.py").exists():
@@ -1001,6 +1046,8 @@ def verify_exported_bundle(
             bindings,
             env,
             timeout=timeout,
+            live=live,
+            allow_mutations=allow_mutations,
         )
         replay_checks.extend(server_replay)
         checks.extend(server_leaks)

@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import quote, unquote, unquote_plus
 
-from wire2mcp.export._common import build_credential_bindings
+from wire2mcp.export._common import _sanitize_comment, build_credential_bindings
 from wire2mcp.ir import EndpointSpec, SecretBinding
 
 _TOKEN_PREFIXES = (
@@ -33,13 +33,16 @@ _SECRET_PREFIX_RE = re.compile(
 )
 _KEY_VALUE_SECRET_RE = re.compile(
     r"(?i)(?P<key>(?:client_secret|refresh_token|access_token|auth_token|private_key|"
-    r"session_token|api[_-]?key|apikey|password|passwd|pwd|secret|token|authorization))"
+    r"session_token|api[_-]?key|apikey|password|passwd|passcode|passphrase|pwd|"
+    r"secret|token|authorization|(?<![A-Za-z])(?:pass|pin)(?![A-Za-z])))"
     r"[\"'`]?\]?\s*(?P<sep>[:=])\s*(?P<quote>[\"'`])(?P<value>[^\"'`\n\r]+)(?P=quote)"
 )
 _SENSITIVE_NAME_RE = re.compile(
-    r"(?i)(?:password|passwd|pwd|passcode|secret|token|api[_-]?key|apikey|"
-    r"authorization|credential|private[_-]?key|access[_-]?key|session(?:[_-]?id)?|cookie)"
+    r"(?i)(?:password|passwd|passcode|passphrase|secret|token|api[_-]?key|apikey|"
+    r"authorization|credential|private[_-]?key|access[_-]?key|session(?:[_-]?id)?|cookie|"
+    r"(?<![A-Za-z])(?:pass|pwd|pin)(?![A-Za-z]))"
 )
+_SHORT_SENSITIVE_NAME_TOKENS = {"pass", "pwd", "pin", "passcode", "passphrase"}
 _ENV_VAR_RE = re.compile(r"^(?:WIRE2MCP_[A-Z0-9_]+|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)$")
 _ENV_EXPR_RE = re.compile(
     r"^WIRE2MCP_[A-Z0-9_]+(?::[-?][A-Za-z0-9_.@:%+\-]+)?$"
@@ -95,9 +98,13 @@ def render_env_template(
     ]
     for binding in bindings:
         lines.append("")
-        lines.append(f"# {binding.location} {binding.name}")
+        lines.append(
+            f"# {_sanitize_comment(binding.location)} {_sanitize_comment(binding.name)}"
+        )
         if binding.prefix:
-            lines.append(f"# client adds prefix: {binding.prefix.strip()}")
+            lines.append(
+                f"# client adds prefix: {_sanitize_comment(binding.prefix.strip())}"
+            )
         if include_values:
             value = binding.sample_value if binding.sample_value else ""
             lines.append(f"{binding.env_var}={_env_quote(value)}")
@@ -118,7 +125,11 @@ def shannon_entropy(value: str) -> float:
 
 
 def is_sensitive_param_name(name: str) -> bool:
-    return bool(_SENSITIVE_NAME_RE.search(name))
+    if _SENSITIVE_NAME_RE.search(name):
+        return True
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
+    tokens = [token for token in re.split(r"[^a-z0-9]+", spaced.lower()) if token]
+    return any(token in _SHORT_SENSITIVE_NAME_TOKENS for token in tokens)
 
 
 def is_placeholder_secret_value(value: str) -> bool:

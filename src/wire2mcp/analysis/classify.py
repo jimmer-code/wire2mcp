@@ -73,6 +73,10 @@ _SENSITIVE_NAME_TOKENS = {
     "secret",
     "password",
     "passwd",
+    "pass",
+    "pwd",
+    "pin",
+    "passcode",
     "passphrase",
     "apikey",
     "auth",
@@ -617,30 +621,49 @@ def _protobuf_body_params(
     params: list[ParamSpec] = []
     for number_text in numbers:
         number = int(number_text)
-        occurrences: list[WireField | None] = []
-        for sample in samples:
-            match = next(
-                (field for field in sample if field.field_number == number), None
-            )
-            occurrences.append(match)
-        non_null = [field for field in occurrences if field is not None]
-        if not non_null:
+        per_sample = [
+            [field for field in sample if field.field_number == number]
+            for sample in samples
+        ]
+        all_occurrences = [field for occurrences in per_sample for field in occurrences]
+        if not all_occurrences:
             continue
-        if not all(_pb_is_scalar(field) for field in non_null):
+        if not all(_pb_is_scalar(field) for field in all_occurrences):
             continue
-        first = non_null[0]
-        values = [_pb_scalar_value(field) for field in non_null]
-        values = [value for value in values if value is not None]
-        schema: SchemaNode = infer_schema_from_values(values)
+        repeated = any(len(occurrences) > 1 for occurrences in per_sample)
+        first = all_occurrences[0]
         notes = tuple(sorted(str(key) for key in first.interpretations))
-        schema = replace(
-            schema,
-            wire_field_number=number,
-            wire_type=first.wire_type,
-            ambiguity_notes=notes,
-        )
-        present_all = all(field is not None for field in occurrences)
+        present_all = all(bool(occurrences) for occurrences in per_sample)
         name = f"field_{number}"
+        default_value: Any = None
+        if repeated:
+            values = [_pb_scalar_value(field) for field in all_occurrences]
+            values = [value for value in values if value is not None]
+            item_schema = infer_schema_from_values(values)
+            schema = SchemaNode(
+                kind="array",
+                items=item_schema,
+                wire_field_number=number,
+                wire_type=first.wire_type,
+                ambiguity_notes=notes + (("repeated",) if "repeated" not in notes else ()),
+            )
+            default_value = values
+            example_values: tuple[Any, ...] = (values,)
+        else:
+            values = [
+                _pb_scalar_value(occurrences[0])
+                for occurrences in per_sample
+                if occurrences
+            ]
+            values = [value for value in values if value is not None]
+            schema = infer_schema_from_values(values)
+            schema = replace(
+                schema,
+                wire_field_number=number,
+                wire_type=first.wire_type,
+                ambiguity_notes=notes,
+            )
+            example_values = _unique_values(values)
         kind: ParamKind = (
             "credential" if _is_credential_param(name, values) else "variable"
         )
@@ -651,8 +674,9 @@ def _protobuf_body_params(
                 kind=kind,
                 required=present_all,
                 schema=schema,
+                default_value=default_value,
                 env_var=_env_var_name(name) if kind == "credential" else None,
-                example_values=_unique_values(values),
+                example_values=example_values,
                 note=f"protobuf wire field {number}",
             )
         )

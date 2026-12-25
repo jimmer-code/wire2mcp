@@ -85,12 +85,44 @@ _STRONG_SIGNATURE_TERMS = (
     "hmac",
 )
 
+_EXPLICIT_SIGNATURE_ERROR_PHRASES = (
+    "invalid signature",
+    "invalid_signature",
+    "signature expired",
+    "signature_expired",
+    "signature mismatch",
+    "bad signature",
+    "missing signature",
+    "missing_signature",
+    "replay_detected",
+    "replay detected",
+    "invalid nonce",
+    "bad nonce",
+    "nonce reused",
+    "timestamp expired",
+    "timestamp_expired",
+    "timestamp drift",
+    "hmac",
+)
+
+_EXPLICIT_AUTH_ERROR_PHRASES = (
+    "session token expired",
+    "session expired",
+    "token expired",
+    "token_expired",
+    "invalid token",
+    "jwt expired",
+    "expired token",
+    "unauthorized",
+)
+
 _READ_LIKE_PATH_TOKENS = ("query", "get", "list", "search", "fetch")
 
-_SKIP_MUTATION_NOTE = (
+SKIP_MUTATION_NOTE = (
     "Skipped live replay for mutating endpoint "
     "(pass allow_mutations=True / --allow-mutations to test live)"
 )
+_SKIP_MUTATION_NOTE = SKIP_MUTATION_NOTE
 
 _DIAGNOSE_TWO_REQUEST_REASONS = {
     "TLS_HANDSHAKE_REJECTED",
@@ -150,20 +182,39 @@ def _cluster_atoms(cluster: EndpointCluster) -> list[str]:
     return _unique_in_order(combined)
 
 
-def _is_mutating_cluster(cluster: EndpointCluster) -> bool:
-    method = cluster.method.upper()
+def is_mutating_request(
+    method: str,
+    protocol: str,
+    path: str,
+    *,
+    graphql_op_type: str | None = None,
+    graphql_operation: str | None = None,
+) -> bool:
+    """Return True when replaying a request live could change server state."""
+
+    method = method.upper()
     if method in {"GET", "HEAD", "OPTIONS"}:
         return False
     if method in {"DELETE", "PUT", "PATCH"}:
         return True
     if method == "POST":
-        if cluster.protocol == "graphql":
-            return cluster.graphql_op_type != "query"
-        if cluster.protocol in ("protobuf", "grpc", "grpc-web", "grpc-web-text"):
-            haystack = f"{cluster.normalized_path} {cluster.graphql_operation or ''}".lower()
+        if protocol == "graphql":
+            return graphql_op_type != "query"
+        if protocol in ("protobuf", "grpc", "grpc-web", "grpc-web-text"):
+            haystack = f"{path} {graphql_operation or ''}".lower()
             return not any(token in haystack for token in _READ_LIKE_PATH_TOKENS)
         return True
     return True
+
+
+def _is_mutating_cluster(cluster: EndpointCluster) -> bool:
+    return is_mutating_request(
+        cluster.method,
+        cluster.protocol,
+        cluster.normalized_path,
+        graphql_op_type=cluster.graphql_op_type,
+        graphql_operation=cluster.graphql_operation,
+    )
 
 
 def _diagnose_request_count(tls: TlsDiagnosis) -> int:
@@ -281,6 +332,23 @@ def _has_strong_signature_term(text: str) -> bool:
     return any(term in lower for term in _STRONG_SIGNATURE_TERMS)
 
 
+def _has_explicit_signature_error(text: str) -> bool:
+    lower = text.lower()
+    return any(phrase in lower for phrase in _EXPLICIT_SIGNATURE_ERROR_PHRASES)
+
+
+def _has_explicit_auth_error(text: str) -> bool:
+    lower = text.lower()
+    return any(phrase in lower for phrase in _EXPLICIT_AUTH_ERROR_PHRASES)
+
+
+def _has_signature_rejection(text: str) -> bool:
+    if _has_explicit_signature_error(text):
+        return True
+    lower = text.lower()
+    return any(term in lower for term in ("signature", "hmac", "nonce", "replay"))
+
+
 def _signature_reason(text: str) -> str:
     lower = text.lower()
     if "expired" in lower:
@@ -307,6 +375,21 @@ def _is_signature_name(name: str) -> bool:
     return any(
         token in lower for token in ("signature", "timestamp", "nonce", "hmac")
     )
+
+
+def _extra_signature_x_headers(cluster: EndpointCluster) -> list[str]:
+    names: list[str] = []
+    for flow in cluster.flows:
+        for key, _value in flow.request.headers:
+            lower = key.lower()
+            if (
+                lower.startswith("x-")
+                and lower not in _EXCLUDED_HEADER_ATOMS
+                and lower not in _BROWSER_NOISE_HEADERS
+                and not _is_signature_name(lower)
+            ):
+                names.append(lower)
+    return _unique_in_order(names)
 
 
 def _signature_candidates(
@@ -549,7 +632,46 @@ def ablate_cluster(
     captured_success = captured_status is not None and 200 <= captured_status < 300
     replay_failed = not (200 <= base_result.status_code < 300)
     if replay_failed:
-        if base_result.status_code in (401, 403) and not has_sig_candidates:
+        if _has_explicit_signature_error(error_text):
+            extra_headers = _extra_signature_x_headers(cluster)
+            if extra_headers:
+                sig_headers = tuple(
+                    _unique_in_order([*sig_headers, *extra_headers])
+                )
+                has_sig_candidates = True
+            signature = _make_signature(
+                _signature_reason(error_text)
+                if _has_signature_term(error_text)
+                else "DYNAMIC_SIGNATURE_REQUIRED",
+                baseline_status=captured_status,
+                replay_status=base_result.status_code,
+                snippet=error_text.strip()[:200] or None,
+            )
+            return _static_report(
+                cluster,
+                atoms,
+                signature,
+                notes=(
+                    "dynamic signature / anti-replay detected on full baseline replay; "
+                    f"{_request_note()}",
+                ),
+                replay_verified=False,
+                probe_count=total_live_requests,
+                tls=tls,
+            )
+        has_authorization_header = any(
+            key.lower() == "authorization"
+            for flow in cluster.flows
+            for key, _value in flow.request.headers
+        )
+        auth_rejected = base_result.status_code in (401, 403) and (
+            not has_sig_candidates
+            or (
+                has_authorization_header
+                and _has_explicit_auth_error(error_text)
+            )
+        )
+        if auth_rejected:
             auth_diag = SignatureDiagnosis(
                 is_dynamic_signature=False,
                 reason="AUTH_REJECTED",
@@ -575,8 +697,10 @@ def ablate_cluster(
             )
             return report
         signature_failure = (
-            (captured_success and 400 <= base_result.status_code < 500 and has_sig_candidates)
-            or _has_strong_signature_term(error_text)
+            captured_success
+            and base_result.status_code in (400, 401, 403)
+            and has_sig_candidates
+            and _has_signature_rejection(error_text)
         )
         if signature_failure:
             signature = _make_signature(
@@ -618,11 +742,14 @@ def ablate_cluster(
             )
             total_live_requests += 1
             mutated_text = _result_text(mutated_result)
-            if (
-                mutated_result.error is None
-                and 400 <= mutated_result.status_code < 500
-                and (has_sig_candidates or _has_signature_term(mutated_text))
-            ):
+            mutation_signature_rejected = (
+                mutated_result.status_code in (401, 403)
+                or (
+                    mutated_result.status_code == 400
+                    and _has_signature_rejection(mutated_text)
+                )
+            )
+            if mutated_result.error is None and mutation_signature_rejected:
                 signature = _make_signature(
                     _signature_reason(mutated_text)
                     if _has_signature_term(mutated_text)
@@ -922,4 +1049,4 @@ def ablate_cluster(
     )
 
 
-__all__ = ["ablate_cluster"]
+__all__ = ["SKIP_MUTATION_NOTE", "ablate_cluster", "is_mutating_request"]

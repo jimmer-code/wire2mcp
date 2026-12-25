@@ -17,6 +17,7 @@ from wire2mcp.ir import (
 )
 
 _ENV_FRAGMENT_RE = re.compile(r"[^A-Za-z0-9]+")
+_COMMENT_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _PY_KEYWORDS = {
     "False",
     "None",
@@ -103,6 +104,13 @@ _TS_RESERVED = {
     "yield",
     "await",
 }
+
+
+def _sanitize_comment(text: str) -> str:
+    """Keep interpolated metadata inert inside shell/Python/TypeScript comments."""
+    cleaned = _COMMENT_CONTROL_RE.sub(" ", text)
+    cleaned = cleaned.replace("*/", "")
+    return cleaned.replace('"""', "")
 
 
 def env_fragment(value: str) -> str:
@@ -449,8 +457,9 @@ def _sanitize_non_proto_sample(spec: EndpointSpec, raw: bytes) -> bytes:
     if redact.scan_for_leaked_secrets(cleaned, secrets):
         return b""
     unquoted = re.search(
-        r"(?i)(?<![A-Za-z0-9_])(?:password|passwd|pwd|client_secret|api[_-]?key|"
-        r"apikey|secret|token|authorization)\s*[:=]\s*([^\s&;,\"'`]+)",
+        r"(?i)(?<![A-Za-z0-9_])(?:password|passwd|passcode|passphrase|pass|pwd|pin|"
+        r"client_secret|api[_-]?key|apikey|secret|token|authorization)"
+        r"\s*[:=]\s*([^\s&;,\"'`]+)",
         cleaned,
     )
     if unquoted is not None:
@@ -488,6 +497,9 @@ def has_request_body(spec: EndpointSpec) -> bool:
 
 def py_identifier(name: str, used: set[str] | None = None) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_]", "_", name)
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_")
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+        cleaned = cleaned.lower()
     if not cleaned or cleaned[0].isdigit():
         cleaned = f"_{cleaned}"
     if cleaned in _PY_KEYWORDS:
@@ -511,6 +523,9 @@ def ts_property_key(name: str) -> str:
 
 def ts_identifier(name: str, used: set[str] | None = None) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_$]", "_", name)
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_")
+    if not re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", name):
+        cleaned = cleaned.lower()
     if not cleaned or cleaned[0].isdigit():
         cleaned = f"_{cleaned}"
     if cleaned in _TS_RESERVED:

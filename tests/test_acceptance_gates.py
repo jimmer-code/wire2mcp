@@ -190,7 +190,9 @@ def bundles(
         config = ExportConfig(runtime="both", http_engine="auto", verify_ssl=False)
         export_bundle(specs, out_dir, config)
         hashes = _hash_bundle(out_dir)
-        report = verify_exported_bundle(specs, out_dir, insecure=True, timeout=20.0)
+        report = verify_exported_bundle(
+            specs, out_dir, insecure=True, timeout=20.0, allow_mutations=True
+        )
         states[fixture_name] = BundleState(
             fixture_name=fixture_name,
             flows=flows,
@@ -386,7 +388,11 @@ def test_gate1_tampered_commands_sh_fails_verification(
         "#!/usr/bin/env bash\nexit 1\n", encoding="utf-8"
     )
     report = verify_exported_bundle(
-        state.specs, tampered_dir, insecure=True, timeout=20.0
+        state.specs,
+        tampered_dir,
+        insecure=True,
+        timeout=20.0,
+        allow_mutations=True,
     )
     assert report.passed is False
     failed = [
@@ -1243,3 +1249,151 @@ async def test_tui_end_to_end(
         assert (export_dir / "mcp_server.ts").exists()
         await pilot.press("q")
         await pilot.pause()
+
+
+def test_cli_verify_variants_never_send_unapproved_mutation_requests(
+    tmp_path: Path,
+) -> None:
+    received: list[tuple[str, str]] = []
+
+    class RecordingHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _record(self) -> None:
+            length = int(self.headers.get("content-length", "0"))
+            if length > 0:
+                self.rfile.read(length)
+            received.append((self.command, self.path))
+            body = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            self._record()
+
+        def do_POST(self) -> None:
+            self._record()
+
+        def do_DELETE(self) -> None:
+            self._record()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), RecordingHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address[:2]
+        base = f"http://{host}:{port}"
+
+        def entry(
+            method: str,
+            url: str,
+            response_text: str,
+            request_text: str | None = None,
+        ) -> dict[str, Any]:
+            request: dict[str, Any] = {
+                "method": method,
+                "url": url,
+                "headers": (
+                    [{"name": "content-type", "value": "application/json"}]
+                    if request_text is not None
+                    else []
+                ),
+            }
+            if request_text is not None:
+                request["postData"] = {
+                    "mimeType": "application/json",
+                    "text": request_text,
+                }
+            return {
+                "request": request,
+                "response": {
+                    "status": 200,
+                    "headers": [
+                        {"name": "content-type", "value": "application/json"}
+                    ],
+                    "content": {
+                        "mimeType": "application/json",
+                        "text": response_text,
+                    },
+                },
+            }
+
+        har_path = tmp_path / "mutations.har"
+        har_path.write_text(
+            json.dumps(
+                {
+                    "log": {
+                        "version": "1.2",
+                        "entries": [
+                            entry(
+                                "POST",
+                                f"{base}/pay",
+                                '{"paid":true,"id":"pay_1"}',
+                                '{"amount":100}',
+                            ),
+                            entry(
+                                "DELETE",
+                                f"{base}/v1/account/7",
+                                '{"deleted":true,"account_id":"7"}',
+                            ),
+                        ],
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        bundle_dir = tmp_path / "mutation-bundle"
+
+        export_verify = _run_cli(
+            [
+                "export",
+                str(har_path),
+                "-o",
+                str(bundle_dir),
+                "--runtime",
+                "both",
+                "--insecure",
+                "--verify",
+            ]
+        )
+        assert export_verify.returncode == 0, (
+            export_verify.stdout + export_verify.stderr
+        )
+        assert received == [], f"export --verify sent mutations: {received}"
+
+        verify_result = _run_cli(
+            [
+                "verify",
+                str(har_path),
+                str(bundle_dir),
+                "--insecure",
+            ]
+        )
+        assert verify_result.returncode == 0, (
+            verify_result.stdout + verify_result.stderr
+        )
+        assert received == [], f"verify sent mutations: {received}"
+
+        verify_offline = _run_cli(
+            [
+                "verify",
+                str(har_path),
+                str(bundle_dir),
+                "--insecure",
+                "--no-live",
+            ]
+        )
+        assert verify_offline.returncode == 0, (
+            verify_offline.stdout + verify_offline.stderr
+        )
+        assert received == [], f"verify --no-live sent mutations: {received}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

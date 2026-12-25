@@ -3,11 +3,82 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import Any
 
 from wire2mcp.ir import SchemaNode, WireField
 
 _ENUM_RE = re.compile(r"^[A-Za-z][A-Za-z_-]*$")
+_SENSITIVE_FIELD_TOKENS = {
+    "pass",
+    "pwd",
+    "pin",
+    "passcode",
+    "passphrase",
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "apikey",
+    "auth",
+    "authorization",
+    "credential",
+    "credentials",
+    "session",
+    "sessionid",
+    "sess",
+    "sid",
+    "jwt",
+    "bearer",
+    "cookie",
+}
+_NON_SECRET_KEY_QUALIFIERS = {
+    "client",
+    "idempotency",
+    "public",
+    "cache",
+    "partition",
+    "sort",
+    "map",
+    "primary",
+    "foreign",
+    "dedup",
+    "dedupe",
+    "routing",
+    "group",
+    "id",
+}
+
+
+def _is_sensitive_field_name(name: str) -> bool:
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
+    tokens = [token for token in re.split(r"[^a-z0-9]+", spaced.lower()) if token]
+    if not tokens:
+        return False
+    if any(token in _SENSITIVE_FIELD_TOKENS for token in tokens):
+        return True
+    if tokens[-1] == "key" and not (set(tokens) & _NON_SECRET_KEY_QUALIFIERS):
+        return True
+    return name.lower().endswith(("-api-key", "_api_key", "-apikey"))
+
+
+def _strip_enum_values(schema: SchemaNode) -> SchemaNode:
+    return replace(
+        schema,
+        enum=(),
+        items=(
+            _strip_enum_values(schema.items)
+            if schema.items is not None
+            else None
+        ),
+        properties={
+            key: _strip_enum_values(value)
+            for key, value in schema.properties.items()
+        },
+        union_types=tuple(
+            _strip_enum_values(value) for value in schema.union_types
+        ),
+    )
 
 
 def _kind_of(value: Any) -> str:
@@ -65,12 +136,14 @@ def _infer_homogeneous(
         required = tuple(
             key for key in all_keys if all(key in item for item in dicts)
         )
-        properties = {
-            key: infer_schema_from_values(
+        properties: dict[str, SchemaNode] = {}
+        for key in all_keys:
+            property_schema = infer_schema_from_values(
                 [item[key] for item in dicts if key in item]
             )
-            for key in all_keys
-        }
+            if _is_sensitive_field_name(key):
+                property_schema = _strip_enum_values(property_schema)
+            properties[key] = property_schema
         return SchemaNode(
             kind="object",
             properties=properties,

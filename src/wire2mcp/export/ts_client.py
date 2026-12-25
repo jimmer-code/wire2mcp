@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from typing import Any, Literal
 
 from wire2mcp.export._common import (
+    _sanitize_comment,
     build_credential_bindings,
     constant_value,
     credential_env_var,
@@ -39,6 +40,7 @@ def _binding_env(
 
 _TS_HELPER_NAMES = {
     "_isRecord",
+    "_parseJsonPreserveBigInt",
     "_base_url",
     "_to_query_value",
     "_require_env",
@@ -92,7 +94,13 @@ def _js_bytes_literal(data: bytes) -> str:
 
 
 def _js_literal(value: Any) -> str:
-    if isinstance(value, (str, int, float, bool)) or value is None:
+    if isinstance(value, bool):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, int):
+        if value > 9007199254740991 or value < -9007199254740991:
+            return json.dumps(str(value), ensure_ascii=False)
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, (str, float)) or value is None:
         return json.dumps(value, ensure_ascii=False)
     if isinstance(value, list):
         return "[" + ", ".join(_js_literal(item) for item in value) + "]"
@@ -138,6 +146,25 @@ def _render_ts_common_helpers(features: dict[str, bool]) -> list[str]:
         "",
         "function _isRecord(value: unknown): value is Record<string, unknown> {",
         '  return typeof value === "object" && value !== null && !Array.isArray(value);',
+        "}",
+        "",
+        "function _parseJsonPreserveBigInt(raw: string): unknown {",
+        "  const reviver = ((",
+        "    _key: string,",
+        "    value: unknown,",
+        "    context?: { source?: string },",
+        "  ): unknown => {",
+        "    if (",
+        '      typeof value === "number" &&',
+        "      context?.source !== undefined &&",
+        "      /^-?\\d+$/.test(context.source) &&",
+        "      !Number.isSafeInteger(value)",
+        "    ) {",
+        "      return context.source;",
+        "    }",
+        "    return value;",
+        "  }) as unknown as (this: unknown, key: string, value: unknown) => unknown;",
+        "  return JSON.parse(raw, reviver);",
         "}",
         "",
         "function _base_url(fallback: string): string {",
@@ -371,14 +398,14 @@ def _render_ts_common_helpers(features: dict[str, bool]) -> list[str]:
                 '  if (typeof value === "bigint") {',
                 "    return value;",
                 "  }",
+                '  if (typeof value === "string") {',
+                "    return BigInt(value.trim());",
+                "  }",
                 '  if (typeof value === "number") {',
                 "    if (!Number.isFinite(value)) {",
                 '      throw new Error("invalid integer value");',
                 "    }",
                 "    return BigInt(Math.trunc(value));",
-                "  }",
-                '  if (typeof value === "string") {',
-                "    return BigInt(value.trim());",
                 "  }",
                 '  if (typeof value === "boolean") {',
                 "    return value ? 1n : 0n;",
@@ -387,7 +414,12 @@ def _render_ts_common_helpers(features: dict[str, bool]) -> list[str]:
                 "}",
                 "",
                 "function _encode_varint(value: unknown): Uint8Array {",
-                "  let current = BigInt.asUintN(64, _to_bigint(value));",
+                '  const parsed = typeof value === "string"',
+                "    ? BigInt(value.trim())",
+                '    : typeof value === "bigint"',
+                "      ? value",
+                "      : _to_bigint(value);",
+                "  let current = BigInt.asUintN(64, parsed);",
                 "  const bytes: number[] = [];",
                 "  while (current > 0x7fn) {",
                 "    bytes.push(Number(current & 0x7fn) | 0x80);",
@@ -508,7 +540,7 @@ def _render_ts_common_helpers(features: dict[str, bool]) -> list[str]:
                 "        chunks.push(packed);",
                 "      } else {",
                 "        for (const item of items) {",
-                "          chunks.push(_encode_proto_scalar(fieldNumber, wireType, kind, spec, item));",
+                "          chunks.push(_encode_proto_scalar(fieldNumber, wireType, itemKind, spec, item));",
                 "        }",
                 "      }",
                 "      continue;",
@@ -939,9 +971,9 @@ def _render_ts_endpoint(
     lines.append("}")
     lines.append("")
     if dynamics:
-        reason = dynamic_signature_details(spec).replace("\n", " ").replace("\r", " ")
+        reason = _sanitize_comment(dynamic_signature_details(spec))
         lines.append(
-            f"// WARNING: {tool_name} requires a dynamic request signature; {reason}."
+            f"// WARNING: {_sanitize_comment(tool_name)} requires a dynamic request signature; {reason}."
         )
         lines.append(
             "// Configure a SignerHook or the WIRE2MCP_SIGNER_CMD external signer command."
@@ -1530,9 +1562,13 @@ def _generate_ts_module(
     for binding in bindings:
         prefix_note = ""
         if binding.prefix:
-            prefix_note = f", client adds prefix {binding.prefix.strip()}"
+            prefix_note = (
+                f", client adds prefix {_sanitize_comment(binding.prefix.strip())}"
+            )
         binding_lines.append(
-            f"//   - {binding.env_var} ({binding.location} {binding.name}{prefix_note})"
+            f"//   - {_sanitize_comment(binding.env_var)} "
+            f"({_sanitize_comment(binding.location)} "
+            f"{_sanitize_comment(binding.name)}{prefix_note})"
         )
     if binding_lines:
         lines.append("// Credential environment variables:")
@@ -1541,9 +1577,9 @@ def _generate_ts_module(
     for spec in spec_list:
         if is_dynamic_signature(spec):
             tool_name = effective_tool_name(spec, config)
-            reason = dynamic_signature_details(spec).replace("\n", " ").replace("\r", " ")
+            reason = _sanitize_comment(dynamic_signature_details(spec))
             lines.append(
-                f"// WARNING: {tool_name} requires a dynamic request signature; {reason}."
+                f"// WARNING: {_sanitize_comment(tool_name)} requires a dynamic request signature; {reason}."
             )
             lines.append(
                 "// Configure a SignerHook or the WIRE2MCP_SIGNER_CMD external signer command."
@@ -1669,7 +1705,7 @@ def _render_ts_cli_main() -> list[str]:
         "  }",
         "  let parsed: unknown;",
         "  try {",
-        "    parsed = JSON.parse(options.argsJson);",
+        "    parsed = _parseJsonPreserveBigInt(options.argsJson);",
         "  } catch {",
         '    console.error("--args must be valid JSON");',
         "    return 2;",
@@ -1707,7 +1743,7 @@ def _render_ts_mcp_main(
     tools_json = mcp_tools_list(list(specs), config)
     encoded = json.dumps(tools_json, ensure_ascii=False)
     lines = [
-        f"const _MCP_TOOLS: unknown = JSON.parse({json.dumps(encoded)});",
+        f"const _MCP_TOOLS: unknown = _parseJsonPreserveBigInt({json.dumps(encoded)});",
         "",
         "function _mcp_tools(): Array<Record<string, unknown>> {",
         "  return _MCP_TOOLS as Array<Record<string, unknown>>;",
@@ -1796,7 +1832,7 @@ def _render_ts_mcp_main(
         "    }",
         "    let message: unknown;",
         "    try {",
-        "      message = JSON.parse(stripped);",
+        "      message = _parseJsonPreserveBigInt(stripped);",
         "    } catch {",
         "      return;",
         "    }",

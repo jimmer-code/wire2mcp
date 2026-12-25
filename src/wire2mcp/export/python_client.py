@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from typing import Literal
 
 from wire2mcp.export._common import (
+    _sanitize_comment,
     build_credential_bindings,
     constant_value,
     credential_env_var,
@@ -182,9 +183,13 @@ def _render_docstring(
     for binding in bindings:
         prefix_note = ""
         if binding.prefix:
-            prefix_note = f", client adds prefix {binding.prefix.strip()}"
+            prefix_note = (
+                f", client adds prefix {_sanitize_comment(binding.prefix.strip())}"
+            )
         lines.append(
-            f"  - {binding.env_var} ({binding.location} {binding.name}{prefix_note})"
+            f"  - {_sanitize_comment(binding.env_var)} "
+            f"({_sanitize_comment(binding.location)} "
+            f"{_sanitize_comment(binding.name)}{prefix_note})"
         )
     if not bindings:
         lines.append("  (no credential environment variables required)")
@@ -223,9 +228,9 @@ def _render_preamble(
     for spec in specs:
         if is_dynamic_signature(spec):
             tool_name = effective_tool_name(spec, config)
-            reason = dynamic_signature_details(spec).replace("\n", " ").replace("\r", " ")
+            reason = _sanitize_comment(dynamic_signature_details(spec))
             warning_lines.append(
-                f"# WARNING: {tool_name} requires a dynamic request signature; {reason}."
+                f"# WARNING: {_sanitize_comment(tool_name)} requires a dynamic request signature; {reason}."
             )
             warning_lines.append(
                 "# Configure a SignerHook or the WIRE2MCP_SIGNER_CMD external signer command."
@@ -933,9 +938,9 @@ def _render_endpoint(
 
     lines: list[str] = []
     if dynamics:
-        reason = dynamic_signature_details(spec).replace("\n", " ").replace("\r", " ")
+        reason = _sanitize_comment(dynamic_signature_details(spec))
         lines.append(
-            f"# WARNING: {tool_name} requires a dynamic request signature; {reason}."
+            f"# WARNING: {_sanitize_comment(tool_name)} requires a dynamic request signature; {reason}."
         )
         lines.append(
             "# Configure a SignerHook or the WIRE2MCP_SIGNER_CMD external signer command."

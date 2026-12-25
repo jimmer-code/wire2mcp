@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 from contextlib import contextmanager
+from dataclasses import replace
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -30,6 +31,7 @@ from wire2mcp.export import (
     render_env_template,
     scan_for_leaked_secrets,
 )
+from wire2mcp.export.redact import scrub_secret_text
 from wire2mcp.ir import (
     AblationReport,
     EndpointSpec,
@@ -41,6 +43,7 @@ from wire2mcp.ir import (
     TlsDiagnosis,
     ToolAnnotations,
 )
+from wire2mcp.verify import verify_exported_bundle
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -1969,6 +1972,643 @@ def test_grpc_web_text_segmented_base64_decodes_trailers(
         assert result["grpc_status"] == "0"
         assert len(result["frames"]) == 2
         assert result["frames"][1]["trailers"]["grpc-message"] == "OK"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_comment_and_code_injection_via_param_names_is_inert(tmp_path: Path) -> None:
+    marker = tmp_path / "w2m_comment_pwned"
+    injection_name = f'bad"\n$(touch {marker})\n"""%0A'
+    str_schema = SchemaNode(kind="string")
+    spec = _minimal_spec(
+        "comment_injection",
+        method="POST",
+        protocol="json",
+        path_template="/api/v2/comment-inject",
+        params=(
+            _param(
+                injection_name,
+                "header",
+                "credential",
+                str_schema,
+                required=True,
+                example_values=("tok_header_secret_123456",),
+            ),
+            _param(
+                f"q{injection_name}",
+                "query",
+                "variable",
+                str_schema,
+                required=False,
+            ),
+            _param(
+                f"b{injection_name}",
+                "body",
+                "variable",
+                str_schema,
+                required=False,
+            ),
+        ),
+    )
+    out_dir = tmp_path / "comment_bundle"
+    files = export_bundle(
+        [spec], out_dir, ExportConfig(runtime="both", verify_ssl=True)
+    )
+    for name in ("client.py", "mcp_server.py"):
+        compile(files[name].read_text(encoding="utf-8"), name, "exec")
+
+    tsc = shutil.which("tsc") or "tsc"
+    for name in ("client.ts", "mcp_server.ts"):
+        checked = _run(
+            [tsc, "--noEmit", "--strict", str(files[name])], cwd=out_dir
+        )
+        assert checked.returncode == 0, name + "\n" + checked.stdout + checked.stderr
+
+    env_example = files[".env.example"]
+    sourced = _run(
+        ["bash", "-c", 'source "$1"', "bash", str(env_example)]
+    )
+    assert sourced.returncode == 0, sourced.stdout + sourced.stderr
+    assert not marker.exists()
+
+    syntax = _run(["bash", "-n", str(files["commands.sh"])])
+    assert syntax.returncode == 0, syntax.stdout + syntax.stderr
+
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_curl = fake_bin / "curl"
+    fake_curl.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    fake_curl.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    for binding in extract_secret_bindings([spec]):
+        env[binding.env_var] = binding.sample_value or "value"
+    execution = _run(
+        ["bash", str(files["commands.sh"]), "comment_injection"],
+        cwd=out_dir,
+        env=env,
+    )
+    assert execution.returncode == 0, execution.stdout + execution.stderr
+    assert not marker.exists()
+
+
+def test_short_credential_names_scrubbed_in_graphql_and_never_leak(
+    tmp_path: Path,
+) -> None:
+    for key in ("pass", "pwd", "pin"):
+        query = f'mutation Login {{ login({key}: "hunter2") {{ token }} }}'
+        assert scan_for_leaked_secrets(query), key
+        redacted = scrub_secret_text(query, [])
+        assert "hunter2" not in redacted, redacted
+        assert "<redacted>" in redacted
+
+    secret_values = {
+        "pass": "inline-pass-secret-1111",
+        "pwd": "inline-pwd-secret-2222",
+        "pin": "inline-pin-secret-3333",
+    }
+    query = (
+        "mutation Login { login("
+        f'pass: "{secret_values["pass"]}", '
+        f'pwd: "{secret_values["pwd"]}", '
+        f'pin: "{secret_values["pin"]}"'
+        ") { token } }"
+    )
+    str_schema = SchemaNode(kind="string")
+    spec = _minimal_spec(
+        "login_graphql",
+        method="POST",
+        protocol="graphql",
+        path_template="/api/v2/graphql",
+        graphql_operation="Login",
+        graphql_query=query,
+        params=tuple(
+            _param(
+                name,
+                "body",
+                "credential",
+                str_schema,
+                required=True,
+                example_values=(value,),
+            )
+            for name, value in secret_values.items()
+        ),
+    )
+    out_dir = tmp_path / "short_cred_bundle"
+    files = export_bundle(
+        [spec], out_dir, ExportConfig(runtime="both", verify_ssl=True)
+    )
+    for name, path in files.items():
+        text = path.read_text(encoding="utf-8")
+        for secret in secret_values.values():
+            assert secret not in text, f"{name} leaked {secret}"
+        if name in ("client.py", "client.ts"):
+            assert "<redacted>" in text, name
+            assert "WIRE2MCP_BODY_PASS" in text
+            assert "WIRE2MCP_BODY_PWD" in text
+            assert "WIRE2MCP_BODY_PIN" in text
+    assert scan_for_leaked_secrets(query, list(secret_values.values()))
+
+    env = _client_env([spec])
+    messages = [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "wire2mcp-test", "version": "0.1.0"},
+            },
+        },
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+    ]
+    payload = "".join(json.dumps(message) + "\n" for message in messages)
+    for server_name, command in (
+        ("mcp_server.py", [sys.executable, str(out_dir / "mcp_server.py")]),
+        (
+            "mcp_server.ts",
+            [shutil.which("node") or "node", str(out_dir / "mcp_server.ts")],
+        ),
+    ):
+        result = subprocess.run(
+            command,
+            cwd=str(out_dir),
+            env=env,
+            input=payload,
+            text=True,
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+        assert result.returncode == 0, server_name + result.stdout + result.stderr
+        for secret in secret_values.values():
+            assert secret not in result.stdout
+        responses = {
+            response.get("id"): response
+            for response in (
+                json.loads(line)
+                for line in result.stdout.splitlines()
+                if line.strip()
+            )
+        }
+        tools = responses[2]["result"]["tools"]
+        assert tools
+        for tool in tools:
+            assert tool["inputSchema"]["properties"] == {}
+            serialized = json.dumps(tool)
+            for secret in secret_values.values():
+                assert secret not in serialized
+
+
+@pytest.mark.parametrize("runtime_kind", ["python", "ts"])
+def test_protobuf_repeated_string_client_roundtrip(
+    tmp_path: Path, runtime_kind: str
+) -> None:
+    spec = _minimal_spec(
+        "proto_repeated_tags",
+        protocol="protobuf",
+        request_content_type="application/x-protobuf",
+        response_content_type="application/x-protobuf",
+        params=(
+            _param(
+                "tags",
+                "body",
+                "variable",
+                SchemaNode(
+                    kind="array",
+                    items=SchemaNode(kind="string"),
+                    wire_field_number=5,
+                    wire_type=2,
+                ),
+                required=False,
+                default_value=["tag-a", "tag-b", "tag-c"],
+                example_values=(["tag-a", "tag-b", "tag-c"],),
+            ),
+        ),
+        sample_request_body_raw=b"",
+    )
+    out_dir = tmp_path / "repeated_bundle"
+    export_bundle([spec], out_dir, ExportConfig(runtime="both"))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _CaptureHandler)
+    _CaptureHandler.captured = []
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address[:2]
+        base_url = f"http://{host}:{port}"
+        _run_generated_client(
+            {"dir": out_dir, "specs": [spec], "config": ExportConfig(runtime="both")},
+            runtime_kind,
+            "proto_repeated_tags",
+            {},
+            base_url,
+        )
+        assert len(_CaptureHandler.captured) == 1
+        entries = _pb_entries(_CaptureHandler.captured[0])
+        repeated = [
+            entry[2]
+            for entry in entries
+            if entry[0] == 5 and entry[1] == 2
+        ]
+        assert repeated == [b"tag-a", b"tag-b", b"tag-c"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("runtime_kind", ["python", "ts"])
+def test_protobuf_large_int64_and_unsigned_varint_precision(
+    tmp_path: Path, runtime_kind: str
+) -> None:
+    unsigned_max_minus_seven = 18446744073709551609
+    unsafe_positive = 9007199254740993
+    spec = _minimal_spec(
+        "proto_big_ints",
+        protocol="protobuf",
+        request_content_type="application/x-protobuf",
+        response_content_type="application/x-protobuf",
+        params=(
+            _param(
+                "u64_default",
+                "body",
+                "variable",
+                SchemaNode(kind="integer", wire_field_number=1, wire_type=0),
+                required=False,
+                default_value=unsigned_max_minus_seven,
+            ),
+            _param(
+                "i64_default",
+                "body",
+                "variable",
+                SchemaNode(kind="integer", wire_field_number=2, wire_type=0),
+                required=False,
+                default_value=unsafe_positive,
+            ),
+            _param(
+                "neg_arg",
+                "body",
+                "variable",
+                SchemaNode(kind="integer", wire_field_number=3, wire_type=0),
+                required=True,
+            ),
+            _param(
+                "u64_arg",
+                "body",
+                "variable",
+                SchemaNode(kind="integer", wire_field_number=4, wire_type=0),
+                required=True,
+            ),
+            _param(
+                "i64_arg",
+                "body",
+                "variable",
+                SchemaNode(kind="integer", wire_field_number=5, wire_type=0),
+                required=True,
+            ),
+        ),
+        sample_request_body_raw=b"",
+    )
+    out_dir = tmp_path / "bigint_bundle"
+    files = export_bundle([spec], out_dir, ExportConfig(runtime="both"))
+    ts_text = files["client.ts"].read_text(encoding="utf-8")
+    assert '"18446744073709551609"' in ts_text
+    assert '"9007199254740993"' in ts_text
+    assert "function _parseJsonPreserveBigInt" in ts_text
+    assert "number | string | bigint" in ts_text
+
+    if runtime_kind == "ts":
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _CaptureHandler)
+        _CaptureHandler.captured = []
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            host, port = server.server_address[:2]
+            base_url = f"http://{host}:{port}"
+            exported_like = {
+                "dir": out_dir,
+                "specs": [spec],
+                "config": ExportConfig(runtime="both"),
+            }
+            arguments = {
+                "neg_arg": -7,
+                "u64_arg": unsigned_max_minus_seven,
+                "i64_arg": unsafe_positive,
+            }
+            _run_generated_client(
+                exported_like,
+                "ts",
+                "proto_big_ints",
+                arguments,
+                base_url,
+            )
+            assert len(_CaptureHandler.captured) == 1
+            entries = _pb_entries(_CaptureHandler.captured[0])
+            values = {
+                entry[0]: entry[2] for entry in entries if entry[1] == 0
+            }
+            assert values[1] == unsigned_max_minus_seven
+            assert values[2] == unsafe_positive
+            assert values[3] == unsigned_max_minus_seven
+            assert values[4] == unsigned_max_minus_seven
+            assert values[5] == unsafe_positive
+
+            _CaptureHandler.captured = []
+            env = _client_env([spec])
+            env["WIRE2MCP_BASE_URL"] = base_url
+            raw_arguments = (
+                '{"neg_arg": -7, "u64_arg": 18446744073709551609, '
+                '"i64_arg": 9007199254740993}'
+            )
+            messages = [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {
+                            "name": "wire2mcp-test",
+                            "version": "0.1.0",
+                        },
+                    },
+                },
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                (
+                    '{"jsonrpc": "2.0", "id": 2, "method": "tools/call", '
+                    '"params": {"name": "proto_big_ints", "arguments": '
+                    + raw_arguments
+                    + "}}"
+                ),
+            ]
+            payload = "\n".join(
+                message if isinstance(message, str) else json.dumps(message)
+                for message in messages
+            ) + "\n"
+            result = subprocess.run(
+                [
+                    shutil.which("node") or "node",
+                    str(out_dir / "mcp_server.ts"),
+                ],
+                cwd=str(out_dir),
+                env=env,
+                input=payload,
+                text=True,
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+            assert result.returncode == 0, result.stdout + result.stderr
+            responses = {
+                response.get("id"): response
+                for response in (
+                    json.loads(line)
+                    for line in result.stdout.splitlines()
+                    if line.strip()
+                )
+            }
+            assert responses[2]["result"]["isError"] is False
+            assert len(_CaptureHandler.captured) == 1
+            entries = _pb_entries(_CaptureHandler.captured[0])
+            values = {
+                entry[0]: entry[2] for entry in entries if entry[1] == 0
+            }
+            assert values == {
+                1: unsigned_max_minus_seven,
+                2: unsafe_positive,
+                3: unsigned_max_minus_seven,
+                4: unsigned_max_minus_seven,
+                5: unsafe_positive,
+            }
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+
+def test_verify_exported_bundle_accepts_empty_json_list_and_object(
+    tmp_path: Path,
+) -> None:
+    class _EmptyJsonHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            body = b"[]" if urlsplit(self.path).path == "/empty-list" else b"{}"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _EmptyJsonHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address[:2]
+        base_url = f"http://{host}:{port}"
+        specs = [
+            replace(
+                _minimal_spec(
+                    "get_empty_list",
+                    base_url=base_url,
+                    method="GET",
+                    protocol="json",
+                    request_content_type="",
+                    response_content_type="application/json",
+                    path_template="/empty-list",
+                    params=(),
+                ),
+                sample_response_body_raw=b"[]",
+                sample_response_status=200,
+            ),
+            replace(
+                _minimal_spec(
+                    "get_empty_object",
+                    base_url=base_url,
+                    method="GET",
+                    protocol="json",
+                    request_content_type="",
+                    response_content_type="application/json",
+                    path_template="/empty-object",
+                    params=(),
+                ),
+                sample_response_body_raw=b"{}",
+                sample_response_status=200,
+            ),
+        ]
+        out_dir = tmp_path / "empty_json_bundle"
+        export_bundle(specs, out_dir, ExportConfig(runtime="both"))
+        report = verify_exported_bundle(
+            specs, out_dir, timeout=20.0, insecure=True
+        )
+        assert report.passed, "\n".join(
+            f"{check.target} {check.tool_name}: {check.detail}"
+            for check in report.checks
+            if not check.passed
+        )
+        expected = {
+            ("client.py", "get_empty_list"),
+            ("client.ts", "get_empty_list"),
+            ("commands.sh", "get_empty_list"),
+            ("mcp_server.py", "get_empty_list"),
+            ("mcp_server.ts", "get_empty_list"),
+            ("client.py", "get_empty_object"),
+            ("client.ts", "get_empty_object"),
+            ("commands.sh", "get_empty_object"),
+            ("mcp_server.py", "get_empty_object"),
+            ("mcp_server.ts", "get_empty_object"),
+        }
+        replayed = {
+            (check.target, check.tool_name)
+            for check in report.replay_checks
+            if check.passed
+        }
+        assert expected <= replayed
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_commands_sh_url_query_and_json_credential_encoding(tmp_path: Path) -> None:
+    class _EncodingHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        requests: list[tuple[str, str, bytes]] = []
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _reply(self) -> None:
+            body = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            type(self).requests.append((self.command, self.path, b""))
+            self._reply()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("content-length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b""
+            type(self).requests.append((self.command, self.path, raw))
+            self._reply()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _EncodingHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address[:2]
+        base_url = f"http://{host}:{port}"
+        str_schema = SchemaNode(kind="string")
+        search_spec = _minimal_spec(
+            "search_secure",
+            base_url=base_url,
+            method="GET",
+            protocol="json",
+            request_content_type="",
+            response_content_type="application/json",
+            path_template="/api/v2/search",
+            params=(
+                _param(
+                    "api_key",
+                    "query",
+                    "credential",
+                    str_schema,
+                    required=True,
+                    example_values=("a+b&c=d",),
+                ),
+            ),
+        )
+        password_value = 'p"a\\s'
+        login_spec = _minimal_spec(
+            "login_secure",
+            base_url=base_url,
+            method="POST",
+            protocol="json",
+            request_content_type="application/json",
+            response_content_type="application/json",
+            path_template="/api/v2/login",
+            params=(
+                _param(
+                    "username",
+                    "body",
+                    "variable",
+                    str_schema,
+                    required=True,
+                    example_values=("alice",),
+                ),
+                _param(
+                    "password",
+                    "body",
+                    "credential",
+                    str_schema,
+                    required=True,
+                    example_values=(password_value,),
+                ),
+            ),
+        )
+        out_dir = tmp_path / "encoding_bundle"
+        files = export_bundle(
+            [search_spec, login_spec], out_dir, ExportConfig(runtime="both")
+        )
+        commands_text = files["commands.sh"].read_text(encoding="utf-8")
+        assert "_w2m_json_str()" in commands_text
+        assert "--url-query" in commands_text
+        syntax = _run(["bash", "-n", str(files["commands.sh"])])
+        assert syntax.returncode == 0, syntax.stdout + syntax.stderr
+
+        env = os.environ.copy()
+        for binding in extract_secret_bindings([search_spec, login_spec]):
+            env[binding.env_var] = binding.sample_value
+        curl_home = tmp_path / "curlhome"
+        curl_home.mkdir()
+        (curl_home / ".curlrc").write_text('noproxy = "*"\n', encoding="utf-8")
+        (curl_home / "curlrc").write_text('noproxy = "*"\n', encoding="utf-8")
+        env["CURL_HOME"] = str(curl_home)
+        env["XDG_CONFIG_HOME"] = str(curl_home)
+        env["HOME"] = str(curl_home)
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            env.pop(key, None)
+
+        _EncodingHandler.requests = []
+        get_result = _run(
+            ["bash", str(files["commands.sh"]), "search_secure"],
+            cwd=out_dir,
+            env=env,
+        )
+        assert get_result.returncode == 0, get_result.stdout + get_result.stderr
+        assert len(_EncodingHandler.requests) == 1
+        method, path, _body = _EncodingHandler.requests[0]
+        assert method == "GET"
+        parsed = urlsplit(path)
+        assert parsed.path == "/api/v2/search"
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        assert query == {"api_key": ["a+b&c=d"]}
+
+        _EncodingHandler.requests = []
+        post_result = _run(
+            ["bash", str(files["commands.sh"]), "login_secure"],
+            cwd=out_dir,
+            env=env,
+        )
+        assert post_result.returncode == 0, post_result.stdout + post_result.stderr
+        assert len(_EncodingHandler.requests) == 1
+        method, path, raw_body = _EncodingHandler.requests[0]
+        assert method == "POST"
+        assert urlsplit(path).path == "/api/v2/login"
+        parsed_body = json.loads(raw_body.decode("utf-8"))
+        assert parsed_body == {"username": "alice", "password": password_value}
     finally:
         server.shutdown()
         server.server_close()

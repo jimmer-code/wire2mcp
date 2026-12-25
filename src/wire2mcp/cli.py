@@ -302,14 +302,26 @@ def _cmd_export(args: argparse.Namespace, console: Console) -> int:
             table.add_row(name, str(path))
         console.print(table)
         return 0
-    report = verify_exported_bundle(specs, args.out, insecure=args.insecure)
+    report = verify_exported_bundle(
+        specs,
+        args.out,
+        insecure=args.insecure,
+        allow_mutations=args.allow_mutations,
+        live=not args.no_live,
+    )
     _print_verify_report(report, console)
     return 0 if report.passed else 1
 
 
 def _cmd_verify(args: argparse.Namespace, console: Console) -> int:
     _flows, specs = _analyze(args.capture_file, args)
-    report = verify_exported_bundle(specs, args.out_dir, insecure=args.insecure)
+    report = verify_exported_bundle(
+        specs,
+        args.out_dir,
+        insecure=args.insecure,
+        allow_mutations=args.allow_mutations,
+        live=not args.no_live,
+    )
     if args.json_output:
         _print_json(report_to_dict(report))
     else:

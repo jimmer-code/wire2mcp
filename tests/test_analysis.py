@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import random
 import socket
@@ -1169,3 +1170,264 @@ def test_randomized_unknown_noise_headers_and_cookies_are_minimized(
     assert report.replay_verified is True
     assert report.probe_count < len(noise_names)
     assert report.probe_count < report.total_candidates * 3 // 4
+
+
+def test_mutation_probe_404_on_non_signature_id_is_not_dynamic_signature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    flow = _make_flow(
+        path="/api/v2/orders",
+        query=(("order_id", "42"), ("ts", "123")),
+        response_body=b'{"ok":true}',
+    )
+    cluster = _make_cluster([flow])
+    monkeypatch.setattr(
+        ablate_module,
+        "diagnose_tls_and_replay",
+        lambda *args, **kwargs: (_replay_result(200, b'{"ok":true}'), _tls_ok(200)),
+    )
+
+    def fake_send(*args: Any, **kwargs: Any) -> ReplayResult:
+        url = args[1] if len(args) > 1 else kwargs.get("url", "")
+        if "order_id=43" in str(url):
+            return _replay_result(
+                404,
+                b'{"timestamp":"2026-12-25T00:00:00Z","status":404,"error":"Not Found"}',
+            )
+        return _replay_result(200, b'{"ok":true}')
+
+    monkeypatch.setattr(ablate_module, "send_request", fake_send)
+    report = ablate_cluster(cluster, live=True)
+    assert report.signature.is_dynamic_signature is False
+    assert report.signature.reason != "DYNAMIC_SIGNATURE_REQUIRED"
+    assert report.signature.reason != "INVALID_SIGNATURE"
+    params = {
+        param.name: param
+        for param in classify_cluster_params(cluster, report)
+    }
+    assert params["order_id"].kind != "dynamic_signature"
+    assert params.get("ts") is None or params["ts"].kind != "dynamic_signature"
+
+
+@pytest.mark.parametrize("status", [400, 404, 500])
+def test_spring_timestamp_error_body_is_not_dynamic_signature(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    flow = _make_flow(
+        path="/api/v2/orders",
+        query=(("order_id", "42"), ("ts", "123")),
+        response_body=b'{"ok":true}',
+    )
+    cluster = _make_cluster([flow])
+    body = (
+        f'{{"timestamp":"2026-12-25T00:00:00.000+00:00","status":{status},'
+        '"error":"Not Found"}}'
+    ).encode()
+    monkeypatch.setattr(
+        ablate_module,
+        "diagnose_tls_and_replay",
+        lambda *args, **kwargs: (_replay_result(status, body), _tls_ok(status)),
+    )
+
+    def fail_send(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("non-2xx baseline must not trigger mutation probes")
+
+    monkeypatch.setattr(ablate_module, "send_request", fail_send)
+    report = ablate_cluster(cluster, live=True)
+    assert report.signature.is_dynamic_signature is False
+    assert report.signature.reason is None
+
+
+def test_expired_bearer_with_ts_param_is_auth_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    flow = _make_flow(
+        path="/api/v2/account",
+        query=(("ts", "123"),),
+        headers=(("authorization", "Bearer w2m_expired_token"),),
+        response_body=b'{"user":"alice"}',
+    )
+    cluster = _make_cluster([flow])
+    monkeypatch.setattr(
+        ablate_module,
+        "diagnose_tls_and_replay",
+        lambda *args, **kwargs: (
+            _replay_result(401, b'{"error":"session token expired"}'),
+            _tls_ok(401),
+        ),
+    )
+
+    def fail_send(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("auth rejection must not trigger mutation probes")
+
+    monkeypatch.setattr(ablate_module, "send_request", fail_send)
+    report = ablate_cluster(cluster, live=True)
+    assert report.signature.is_dynamic_signature is False
+    assert report.signature.reason == "AUTH_REJECTED"
+    assert report.signature.baseline_status == 200
+    assert report.signature.replay_status == 401
+    assert "ts" in report.signature.candidate_query_params
+    assert report.probe_count == 1
+
+
+def test_invalid_signature_403_with_custom_x_header_is_dynamic_signature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    flow = _make_flow(
+        method="POST",
+        path="/api/v2/signed",
+        headers=(("x-s", "abc123"),),
+        body_bytes=b'{"payload":"x"}',
+        response_body=b'{"ok":true}',
+    )
+    cluster = _make_cluster([flow])
+    monkeypatch.setattr(
+        ablate_module,
+        "diagnose_tls_and_replay",
+        lambda *args, **kwargs: (
+            _replay_result(403, b'{"error":"invalid signature"}'),
+            _tls_ok(403),
+        ),
+    )
+
+    def fail_send(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("baseline signature rejection must stop before probes")
+
+    monkeypatch.setattr(ablate_module, "send_request", fail_send)
+    report = ablate_cluster(cluster, live=True, allow_mutations=True)
+    assert report.signature.is_dynamic_signature is True
+    assert report.signature.reason == "INVALID_SIGNATURE"
+    assert "x-s" in report.signature.candidate_headers
+    params = {
+        param.name: param
+        for param in classify_cluster_params(cluster, report)
+    }
+    assert params["x-s"].kind == "dynamic_signature"
+
+
+def test_protobuf_repeated_field_preserves_all_occurrences() -> None:
+    raw = encode_protobuf(
+        (
+            WireField(field_number=1, wire_type=2, raw_value=b"order-x"),
+            WireField(field_number=5, wire_type=2, raw_value=b"tag-a"),
+            WireField(field_number=5, wire_type=2, raw_value=b"tag-b"),
+            WireField(field_number=5, wire_type=2, raw_value=b"tag-c"),
+        )
+    )
+    flow = _make_flow(
+        method="POST",
+        path="/api/v2/rpc/test",
+        body_bytes=raw,
+        body_content_type="application/x-protobuf",
+    )
+    cluster = _make_cluster([flow], protocol="protobuf")
+    params = {
+        param.name: param
+        for param in classify_cluster_params(cluster, _empty_ablation())
+    }
+    repeated = params["field_5"]
+    assert repeated.schema.kind == "array"
+    assert repeated.schema.items is not None
+    assert repeated.schema.items.kind == "string"
+    assert repeated.default_value == ["tag-a", "tag-b", "tag-c"]
+    assert repeated.example_values == (["tag-a", "tag-b", "tag-c"],)
+    assert params["field_1"].schema.kind == "string"
+
+
+def test_short_credential_names_classified_and_never_enum() -> None:
+    query_flow = _make_flow(
+        path="/api/v2/check",
+        query=(
+            ("pass", "query-pass-1"),
+            ("pwd", "query-pwd-2"),
+            ("pin", "query-pin-3"),
+            ("page", "1"),
+        ),
+    )
+    query_cluster = _make_cluster([query_flow])
+    query_params = {
+        param.name: param
+        for param in classify_cluster_params(
+            query_cluster,
+            _empty_ablation(("pass", "pwd", "pin", "page")),
+        )
+    }
+    for name in ("pass", "pwd", "pin"):
+        assert query_params[name].kind == "credential"
+        assert query_params[name].env_var == f"WIRE2MCP_{name.upper()}"
+    assert query_params["page"].kind == "variable"
+
+    body_flow = _make_flow(
+        method="POST",
+        path="/api/v2/login",
+        body_bytes=(
+            b'{"pass":"body-pass-1","pwd":"body-pwd-2","pin":"body-pin-3",'
+            b'"username":"alice"}'
+        ),
+    )
+    body_params = {
+        param.name: param
+        for param in classify_cluster_params(
+            _make_cluster([body_flow]), _empty_ablation()
+        )
+    }
+    for name in ("pass", "pwd", "pin"):
+        assert body_params[name].kind == "credential"
+    assert body_params["username"].kind == "variable"
+
+    gql_flow = _make_flow(
+        method="POST",
+        path="/api/v2/graphql",
+        body_bytes=json.dumps(
+            {
+                "query": (
+                    'mutation Login { login(pass: "hunter2", pwd: "hunter3", '
+                    'pin: "4321") { token } }'
+                ),
+                "operationName": "Login",
+                "variables": {
+                    "pass": "v1",
+                    "pwd": "v2",
+                    "pin": "v3",
+                    "projectId": "p1",
+                },
+            }
+        ).encode(),
+    )
+    gql_params = {
+        param.name: param
+        for param in classify_cluster_params(
+            _make_cluster([gql_flow], protocol="graphql", graphql_operation="Login"),
+            _empty_ablation(),
+        )
+    }
+    for name in ("variables.pass", "variables.pwd", "variables.pin"):
+        assert gql_params[name].kind == "credential"
+    assert gql_params["variables.projectId"].kind == "variable"
+
+    schema = infer_schema_from_values(
+        [
+            {
+                "pass": "alpha",
+                "pwd": "charlie",
+                "pin": "echo",
+                "password": "golf",
+                "api_key": "india",
+                "client_secret": "kilo",
+                "mode": "fast",
+            },
+            {
+                "pass": "bravo",
+                "pwd": "delta",
+                "pin": "foxtrot",
+                "password": "hotel",
+                "api_key": "juliet",
+                "client_secret": "lima",
+                "mode": "slow",
+            },
+        ]
+    )
+    assert schema.kind == "object"
+    for name in ("pass", "pwd", "pin", "password", "api_key", "client_secret"):
+        assert schema.properties[name].enum == (), name
+    assert schema.properties["mode"].enum == ("fast", "slow")
