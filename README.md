@@ -192,7 +192,7 @@ export WIRE2MCP_AUTH_FAILURE_REGEX='"code"[[:space:]]*:[[:space:]]*500'
 export WIRE2MCP_AUTH_REFRESH_CMD="python3 /absolute/path/to/wire2mcp/scripts/wire2mcp_captcha_bridge.py"
 ```
 
-The bridge relies on the browser's saved credentials, or on `HQEW_USERNAME` / `HQEW_PASSWORD` when the login form is empty. `--login-url`, `--target-url`, `--cookie-name`, header/env names, and captcha options are configurable; the form selectors are specific to the HQEW login page.
+The bridge relies on the browser's saved credentials, or on `HQEW_USERNAME` / `HQEW_PASSWORD` when the login form is empty. `--login-url`, `--target-url`, `--cookie-name`, header/env names, and captcha options are configurable; the form selectors are specific to the HQEW login page. The end-to-end agent workflow is captured in [`skills/wire2mcp-captcha/SKILL.md`](skills/wire2mcp-captcha/SKILL.md).
 
 ## Security and safety guarantees
 

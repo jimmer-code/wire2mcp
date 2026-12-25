@@ -119,7 +119,7 @@ export WIRE2MCP_AUTH_FAILURE_REGEX='"code"[[:space:]]*:[[:space:]]*500'
 export WIRE2MCP_AUTH_REFRESH_CMD="python3 /绝对路径/wire2mcp/scripts/wire2mcp_captcha_bridge.py"
 ```
 
-桥接脚本优先使用浏览器里保存的登录凭据；表单为空时读取 `HQEW_USERNAME` / `HQEW_PASSWORD`。`--login-url`、`--target-url`、`--cookie-name`、请求头/环境变量名与验证码选项均可配置；表单选择器针对华强电子网登录页。
+桥接脚本优先使用浏览器里保存的登录凭据；表单为空时读取 `HQEW_USERNAME` / `HQEW_PASSWORD`。`--login-url`、`--target-url`、`--cookie-name`、请求头/环境变量名与验证码选项均可配置；表单选择器针对华强电子网登录页。 完整 Agent 工作流见 [`skills/wire2mcp-captcha/SKILL.md`](skills/wire2mcp-captcha/SKILL.md)。
 
 ## 开发与测试
 
