@@ -237,6 +237,13 @@ def is_dynamic_signature(spec: EndpointSpec) -> bool:
     return any(param.kind == "dynamic_signature" for param in spec.params)
 
 
+def graphql_variable_name(name: str) -> str:
+    prefix = "variables."
+    if name.startswith(prefix):
+        return name[len(prefix):]
+    return name
+
+
 def dynamic_signature_details(spec: EndpointSpec) -> str:
     diagnosis = spec.ablation.signature
     parts: list[str] = []
@@ -308,6 +315,28 @@ def protocol_body_content_type(protocol: str, fallback: str = "") -> str:
     if protocol == "text":
         return fallback or "text/plain; charset=utf-8"
     return fallback
+
+
+def proto_base_payload(spec: EndpointSpec) -> bytes:
+    raw = spec.sample_request_body_raw
+    if not raw:
+        return b""
+    if spec.protocol == "protobuf":
+        return raw
+    if spec.protocol in {"grpc", "grpc-web", "grpc-web-text"}:
+        from wire2mcp.codecs.grpc import decode_grpc_body
+
+        content_type = protocol_body_content_type(
+            spec.protocol, spec.request_content_type
+        )
+        try:
+            frames = decode_grpc_body(raw, content_type)
+        except ValueError:
+            return b""
+        for frame in frames:
+            if not frame.is_trailer:
+                return frame.payload
+    return b""
 
 
 def has_request_body(spec: EndpointSpec) -> bool:

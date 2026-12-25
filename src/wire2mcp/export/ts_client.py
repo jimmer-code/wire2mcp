@@ -10,8 +10,10 @@ from wire2mcp.export._common import (
     credential_env_var,
     dynamic_signature_details,
     effective_tool_name,
+    graphql_variable_name,
     is_dynamic_signature,
     mcp_tools_list,
+    proto_base_payload,
     proto_param_descriptors,
     protocol_body_content_type,
     response_fields_for_spec,
@@ -995,33 +997,34 @@ def _render_ts_endpoint(
     if spec.protocol == "graphql":
         body.append("  const variables: Record<string, unknown> = {};")
         for param in body_params:
+            gql_name = graphql_variable_name(param.name)
             if param.kind == "constant":
                 value = constant_value(param)
                 if value is not None:
-                    if "." in param.name:
+                    if "." in gql_name:
                         body.append(
-                            f"  _set_nested(variables, {_js_str(param.name)}, {_js_literal(value)});"
+                            f"  _set_nested(variables, {_js_str(gql_name)}, {_js_literal(value)});"
                         )
                     else:
                         body.append(
-                            f"  variables[{_js_str(param.name)}] = {_js_literal(value)};"
+                            f"  variables[{_js_str(gql_name)}] = {_js_literal(value)};"
                         )
             elif param.kind == "credential":
                 env_var = _binding_env(spec_bindings, param)
                 expr = f'_require_env({_js_str(env_var)}, process.env[{_js_str(env_var)}])'
-                if "." in param.name:
+                if "." in gql_name:
                     body.append(
-                        f"  _set_nested(variables, {_js_str(param.name)}, {expr});"
+                        f"  _set_nested(variables, {_js_str(gql_name)}, {expr});"
                     )
                 else:
-                    body.append(f"  variables[{_js_str(param.name)}] = {expr};")
+                    body.append(f"  variables[{_js_str(gql_name)}] = {expr};")
             elif param.kind == "variable":
                 var_name = param_vars[param.name]
                 guard = (not param.required) or param.schema.nullable
-                if "." in param.name:
-                    assignment = f"  _set_nested(variables, {_js_str(param.name)}, {var_name});"
+                if "." in gql_name:
+                    assignment = f"  _set_nested(variables, {_js_str(gql_name)}, {var_name});"
                 else:
-                    assignment = f"  variables[{_js_str(param.name)}] = {var_name};"
+                    assignment = f"  variables[{_js_str(gql_name)}] = {var_name};"
                 if guard:
                     body.append(
                         f"  if ({var_name} !== undefined && {var_name} !== null) {{"
@@ -1097,14 +1100,18 @@ def _render_ts_endpoint(
                     )
             values_literal = "{ " + ", ".join(entries) + " }"
             desc_literal = _js_literal(descriptors)
-            if spec.protocol == "protobuf":
-                body.append(
-                    f"  body = _encode_proto_fields({values_literal}, {desc_literal});"
+            base_payload = proto_base_payload(spec)
+            if base_payload:
+                encoded_expr = (
+                    f"_concat_bytes([{_js_bytes_literal(base_payload)}, "
+                    f"_encode_proto_fields({values_literal}, {desc_literal})])"
                 )
             else:
-                body.append(
-                    f"  const payload = _encode_proto_fields({values_literal}, {desc_literal});"
-                )
+                encoded_expr = f"_encode_proto_fields({values_literal}, {desc_literal})"
+            if spec.protocol == "protobuf":
+                body.append(f"  body = {encoded_expr};")
+            else:
+                body.append(f"  const payload = {encoded_expr};")
                 if spec.protocol == "grpc-web-text":
                     body.append(
                         "  body = new TextEncoder().encode(_bytes_to_base64(_grpc_frame(payload)));"

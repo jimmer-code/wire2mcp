@@ -11,6 +11,7 @@ from wire2mcp.export._common import (
     build_credential_bindings,
     dynamic_signature_details,
     effective_tool_name,
+    graphql_variable_name,
     is_dynamic_signature,
     protocol_body_content_type,
 )
@@ -65,9 +66,11 @@ def _body_json(spec: EndpointSpec) -> str | None:
         for param in spec.params:
             if param.location != "body" or param.kind not in {"variable", "constant"}:
                 continue
+            if param.kind == "variable" and not param.required and param.default_value is None:
+                continue
             value = _first_value(param)
             if value is not None:
-                variables[param.name] = value
+                variables[graphql_variable_name(param.name)] = value
         payload: dict[str, Any] = {
             "operationName": spec.graphql_operation,
             "query": spec.graphql_query or "",
@@ -110,6 +113,8 @@ def generate_curl_command(
     cookie_parts: list[str] = []
     for param in spec.params:
         if param.location == "query" and param.kind in {"constant", "variable"}:
+            if param.kind == "variable" and not param.required and param.default_value is None:
+                continue
             value = _first_value(param)
             if value is not None:
                 query_pairs.append((param.name, str(value)))
@@ -132,6 +137,7 @@ def generate_curl_command(
     url = spec.base_url.rstrip("/") + path
     if query_pairs:
         url = f"{url}?{urlencode(query_pairs)}"
+    stdin_prefix = ""
     parts = ["curl", "-sS", "--http2"]
     if insecure:
         parts.append("--insecure")
@@ -151,6 +157,15 @@ def generate_curl_command(
         if not any("content-type" in arg.lower() for arg in header_args):
             parts.append(_header_arg("Content-Type", content_type))
         parts.append("--data " + shlex.quote(body_json))
+    elif spec.protocol in {"protobuf", "grpc", "grpc-web", "grpc-web-text"}:
+        content_type = protocol_body_content_type(spec.protocol, spec.request_content_type)
+        if not any("content-type" in arg.lower() for arg in header_args):
+            parts.append(_header_arg("Content-Type", content_type))
+        raw_body = spec.sample_request_body_raw
+        if raw_body:
+            escaped = "".join(f"\\x{byte:02x}" for byte in raw_body)
+            stdin_prefix = "printf '%b' " + shlex.quote(escaped) + " | "
+            parts.append("--data-binary @-")
     elif spec.protocol == "form":
         content_type = protocol_body_content_type(spec.protocol, spec.request_content_type)
         if not any("content-type" in arg.lower() for arg in header_args):
@@ -163,7 +178,8 @@ def generate_curl_command(
                 parts.append(
                     "--data-urlencode " + shlex.quote(f"{param.name}={value}")
                 )
-    return " ".join(parts)
+    command = " ".join(parts)
+    return stdin_prefix + command if stdin_prefix else command
 
 
 def generate_curl_commands(specs: Sequence[EndpointSpec], config: ExportConfig) -> str:

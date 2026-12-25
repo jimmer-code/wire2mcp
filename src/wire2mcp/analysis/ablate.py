@@ -424,14 +424,15 @@ def ablate_cluster(
     rep = cluster.flows[0]
 
     if not live:
+        filtered_kept, filtered_dropped = _noise_filtered_atoms(atoms)
         return AblationReport(
             ran_live=False,
             total_candidates=len(atoms),
-            kept_atoms=tuple(atoms),
-            dropped_atoms=(),
+            kept_atoms=tuple(filtered_kept),
+            dropped_atoms=tuple(filtered_dropped),
             probe_count=0,
             volatile_response_paths=(),
-            notes=("live ablation disabled; retaining all candidate atoms conservatively",),
+            notes=("live ablation disabled; using static browser-noise heuristics only",),
         )
 
     active_rep = [atom for atom in atoms if atom in set(_atoms_for_flow(rep))]

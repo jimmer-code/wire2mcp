@@ -11,9 +11,11 @@ from wire2mcp.export._common import (
     dynamic_signature_details,
     effective_tool_name,
     engine_for_spec,
+    graphql_variable_name,
     has_request_body,
     is_dynamic_signature,
     mcp_tools_list,
+    proto_base_payload,
     proto_param_descriptors,
     protocol_body_content_type,
     py_identifier,
@@ -226,10 +228,12 @@ def _render_preamble(
         lines.append("")
     default_verify = "True" if config.verify_ssl else "False"
     if mode == "mcp":
-        lines.append(
-            '_VERIFY_SSL = '
-            f'{default_verify} and os.environ.get("WIRE2MCP_INSECURE") != "1"'
-        )
+        if config.verify_ssl:
+            lines.append(
+                '_VERIFY_SSL = True and os.environ.get("WIRE2MCP_INSECURE") != "1"'
+            )
+        else:
+            lines.append("_VERIFY_SSL = False")
     else:
         lines.append(f"_VERIFY_SSL = {default_verify}")
     lines.append("")
@@ -990,33 +994,34 @@ def _render_endpoint(
     if spec.protocol == "graphql":
         body.append("    _variables: dict[str, Any] = {}")
         for param in body_params:
+            var_name = graphql_variable_name(param.name)
             if param.kind == "constant":
                 value = constant_value(param)
                 if value is not None:
-                    if "." in param.name:
+                    if "." in var_name:
                         body.append(
-                            f"    _set_nested(_variables, {_py_str(param.name)}, {py_repr(value)})"
+                            f"    _set_nested(_variables, {_py_str(var_name)}, {py_repr(value)})"
                         )
                     else:
                         body.append(
-                            f"    _variables[{_py_str(param.name)}] = {py_repr(value)}"
+                            f"    _variables[{_py_str(var_name)}] = {py_repr(value)}"
                         )
             elif param.kind == "credential":
                 env_var = _binding_env(spec_bindings, param)
                 expr = f"os.environ[{_py_str(env_var)}]"
-                if "." in param.name:
+                if "." in var_name:
                     body.append(
-                        f"    _set_nested(_variables, {_py_str(param.name)}, {expr})"
+                        f"    _set_nested(_variables, {_py_str(var_name)}, {expr})"
                     )
                 else:
-                    body.append(f"    _variables[{_py_str(param.name)}] = {expr}")
+                    body.append(f"    _variables[{_py_str(var_name)}] = {expr}")
             elif param.kind == "variable":
                 py_name = param_names[param.name]
                 guard = (not param.required) or param.schema.nullable
-                if "." in param.name:
-                    assignment = f"    _set_nested(_variables, {_py_str(param.name)}, {py_name})"
+                if "." in var_name:
+                    assignment = f"    _set_nested(_variables, {_py_str(var_name)}, {py_name})"
                 else:
-                    assignment = f"    _variables[{_py_str(param.name)}] = {py_name}"
+                    assignment = f"    _variables[{_py_str(var_name)}] = {py_name}"
                 if guard:
                     body.append(f"    if {py_name} is not None:")
                     body.append("        " + assignment.strip())
@@ -1079,13 +1084,15 @@ def _render_endpoint(
                     )
             values_literal = "{" + ", ".join(value_entries) + "}"
             desc_literal = py_repr(descriptors)
+            base_payload = proto_base_payload(spec)
+            base_literal = f"{_py_bytes_literal(base_payload)} + " if base_payload else ""
             if spec.protocol == "protobuf":
                 body.append(
-                    f"    _body = _encode_proto_fields({values_literal}, {desc_literal})"
+                    f"    _body = {base_literal}_encode_proto_fields({values_literal}, {desc_literal})"
                 )
             else:
                 body.append(
-                    f"    _payload = _encode_proto_fields({values_literal}, {desc_literal})"
+                    f"    _payload = {base_literal}_encode_proto_fields({values_literal}, {desc_literal})"
                 )
                 body.append(
                     '    _frame = b"\\x00" + len(_payload).to_bytes(4, "big") + _payload'

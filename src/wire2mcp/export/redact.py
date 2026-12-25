@@ -30,6 +30,8 @@ _HEADER_NAME_RE = re.compile(r"^[a-z]+(?:-[a-z]+)+$")
 _SIMPLE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _QUERY_PAIR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=[^=&]+$")
 _DOTTED_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$")
+_LOWER_SNAKE_RE = re.compile(r"^[a-z_][a-z0-9]*(?:_[a-z0-9]+)+$")
+_PASCAL_IDENT_RE = re.compile(r"^[A-Z][A-Za-z0-9]*(?:[A-Z][a-z0-9]+)+$")
 _CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9_./:+-])([A-Za-z0-9_][A-Za-z0-9_\-+/=.:]{15,})")
 _AUTH_HEADER_RE = re.compile(
     r"(?i)\bauthorization[\"']?\]?\s*[:=]\s*[\"']?\s*(?:bearer|basic)\s+([A-Za-z0-9._~+/=-]{4,})"
@@ -109,6 +111,8 @@ def _looks_like_secret_candidate(token: str) -> bool:
     if len(slash_parts) >= 3 and all(part.isalpha() for part in slash_parts):
         return False
     prefixed = token.startswith(_TOKEN_PREFIXES)
+    if not prefixed and (_LOWER_SNAKE_RE.match(token) or _PASCAL_IDENT_RE.match(token)):
+        return False
     if not prefixed and "-" in token and token == token.lower():
         hyphen_parts = token.split("-")
         word_parts = sum(

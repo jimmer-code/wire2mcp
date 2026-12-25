@@ -100,7 +100,10 @@ def _is_credential_header(name: str, values: list[str]) -> bool:
 
 def _is_credential_cookie(name: str, values: list[str]) -> bool:
     lower = name.lower()
-    if any(token in lower for token in ("sess", "token", "auth", "jwt", "sid")):
+    tokens = set(re.split(r"[^a-z0-9]+", lower))
+    if tokens & {"sess", "session", "token", "auth", "jwt", "sid"}:
+        return True
+    if lower.endswith(("_sess", "-sess", "_token", "-token", "_auth", "-auth", "_jwt", "-jwt", "_sid", "-sid")):
         return True
     return any(_looks_like_credential_value(value) for value in values)
 

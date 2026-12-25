@@ -64,7 +64,9 @@ def _unique_tool_name(cluster: EndpointCluster, used: set[str]) -> str:
     return candidate
 
 
-def _base_url(cluster: EndpointCluster) -> str:
+def _base_url(cluster: EndpointCluster, base_url_override: str | None = None) -> str:
+    if base_url_override:
+        return base_url_override.rstrip("/")
     default_port = 443 if cluster.scheme == "https" else 80
     if cluster.port == default_port:
         return f"{cluster.scheme}://{cluster.host}"
@@ -248,7 +250,7 @@ def analyze_flows(
                 tool_name=tool_name,
                 description=_description(cluster),
                 method=cluster.method,
-                base_url=_base_url(cluster),
+                base_url=_base_url(cluster, base_url_override),
                 path_template=cluster.normalized_path,
                 protocol=cluster.protocol,
                 request_content_type=request_content_type,
