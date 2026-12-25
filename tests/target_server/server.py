@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import contextlib
 import gzip
 import hashlib
 import hmac
@@ -26,7 +27,6 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
-
 from tests.target_server.certs import ensure_localhost_cert
 from tests.target_server.proto import telemetry_pb2
 from tests.target_server.tls_ja3 import ClientHelloInfo, looks_like_browser_tls, parse_client_hello
@@ -182,7 +182,7 @@ def _maybe_gzip_json(request: Request, payload: dict[str, Any], status_code: int
 
 
 def compute_wallet_signature(timestamp: int, nonce: str, raw_body: bytes) -> str:
-    msg = f"{timestamp}.{nonce}.".encode("utf-8") + raw_body
+    msg = f"{timestamp}.{nonce}.".encode() + raw_body
     return hmac.new(WALLET_HMAC_SECRET, msg, hashlib.sha256).hexdigest()
 
 
@@ -835,10 +835,8 @@ async def run_all_servers(
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
+        with contextlib.suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop_event.set)
-        except NotImplementedError:
-            pass
 
     async def _shutdown_trigger() -> None:
         await stop_event.wait()

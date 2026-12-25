@@ -50,6 +50,7 @@ packages = ["src/wire2mcp"]
 target-version = "py312"
 line-length = 100
 src = ["src", "tests"]
+extend-exclude = ["tests/target_server/proto/telemetry_pb2.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
@@ -64,3 +65,4 @@ exclude = ["tests/target_server/proto/telemetry_pb2.py"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
