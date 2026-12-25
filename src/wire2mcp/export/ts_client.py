@@ -985,6 +985,7 @@ def _render_ts_common_helpers(features: dict[str, bool]) -> list[str]:
                 "  headers: Record<string, string>,",
                 "  requestUrl: string,",
                 "  finalUrl: string,",
+                "  body: Uint8Array,",
                 "): boolean {",
                 "  if (status === 401 || status === 403) {",
                 "    return true;",
@@ -992,12 +993,24 @@ def _render_ts_common_helpers(features: dict[str, bool]) -> list[str]:
                 '  const tokens = ["login", "passport", "signin", "auth"];',
                 "  if (status >= 300 && status < 400) {",
                 '    const location = (headers["location"] ?? "").toLowerCase();',
-                "    return tokens.some((tok) => location.includes(tok));",
+                "    if (tokens.some((tok) => location.includes(tok))) {",
+                "      return true;",
+                "    }",
                 "  }",
                 "  if (finalUrl !== requestUrl) {",
                 "    const lowerFinal = finalUrl.toLowerCase();",
                 "    const lowerReq = requestUrl.toLowerCase();",
-                "    return tokens.some((tok) => lowerFinal.includes(tok) && !lowerReq.includes(tok));",
+                "    if (tokens.some((tok) => lowerFinal.includes(tok) && !lowerReq.includes(tok))) {",
+                "      return true;",
+                "    }",
+                "  }",
+                '  const pattern = (process.env["WIRE2MCP_AUTH_FAILURE_REGEX"] ?? "").trim();',
+                "  if (pattern.length > 0 && body.byteLength > 0) {",
+                "    try {",
+                "      return new RegExp(pattern).test(new TextDecoder().decode(body));",
+                "    } catch {",
+                "      return false;",
+                "    }",
                 "  }",
                 "  return false;",
                 "}",
@@ -1601,7 +1614,7 @@ def _render_ts_endpoint(
         body.append("    if (")
         body.append("      _attempt === 0 &&")
         body.append(
-            "      _should_refresh_auth(response.status, response.headers, url, response.finalUrl) &&"
+            "      _should_refresh_auth(response.status, response.headers, url, response.finalUrl, response.body) &&"
         )
         body.append(
             f"      _run_auth_refresh({_js_str(tool_name)}, response.status, url, response.headers, response.finalUrl)"

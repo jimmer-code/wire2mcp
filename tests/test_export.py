@@ -2706,6 +2706,16 @@ def test_env_file_hot_reload_and_auth_refresh_clients_and_mcp(tmp_path: Path) ->
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
+                if mode == "body":
+                    payload = json.dumps(
+                        {"code": 500, "msg": "session expired"}
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
                 payload = json.dumps({"error": "UNAUTHORIZED"}).encode("utf-8")
                 self.send_response(401)
                 self.send_header("Content-Type", "application/json")
@@ -2832,6 +2842,14 @@ def test_env_file_hot_reload_and_auth_refresh_clients_and_mcp(tmp_path: Path) ->
         "print(json.dumps({'env': {'WIRE2MCP_COOKIE_W2M_SESS': 'tok-refreshed-302'}}))\n",
         encoding="utf-8",
     )
+    refresh_body_script = tmp_path / "refresh_body.py"
+    refresh_body_script.write_text(
+        "import json, sys\n"
+        "payload = json.loads(sys.stdin.read())\n"
+        "assert payload['status'] == 200, payload\n"
+        "print(json.dumps({'env': {'WIRE2MCP_COOKIE_W2M_SESS': 'tok-refreshed-body'}}))\n",
+        encoding="utf-8",
+    )
 
     clean_env = {
         key: value
@@ -2880,7 +2898,26 @@ def test_env_file_hot_reload_and_auth_refresh_clients_and_mcp(tmp_path: Path) ->
             data = json.loads(proc.stdout)
             assert data == {"ok": True, "token_seen": "tok-refreshed-302", "mode": "redirect"}
 
-        # 3. Long-lived MCP server (Python & TypeScript) hot-reloads WIRE2MCP_ENV_FILE without restart
+        # 3. HTTP 200 business-code auth failure matched via WIRE2MCP_AUTH_FAILURE_REGEX
+        for runtime_cmd in (
+            [sys.executable, str(files["client.py"])],
+            [node_bin, str(files["client.ts"])],
+        ):
+            expected_token["value"] = "tok-refreshed-body"
+            run_env = dict(clean_env)
+            run_env["WIRE2MCP_COOKIE_W2M_SESS"] = "tok-stale-body"
+            run_env["WIRE2MCP_AUTH_FAILURE_REGEX"] = r'"code"\s*:\s*500'
+            run_env["WIRE2MCP_AUTH_REFRESH_CMD"] = f"{sys.executable} {refresh_body_script}"
+            proc = _run(
+                [*runtime_cmd, "--call", "get_protected", "--args", '{"mode":"body"}'],
+                cwd=out_dir,
+                env=run_env,
+            )
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            data = json.loads(proc.stdout)
+            assert data == {"ok": True, "token_seen": "tok-refreshed-body", "mode": "body"}
+
+        # 4. Long-lived MCP server (Python & TypeScript) hot-reloads WIRE2MCP_ENV_FILE without restart
         for server_cmd in (
             [sys.executable, str(files["mcp_server.py"])],
             [node_bin, str(files["mcp_server.ts"])],

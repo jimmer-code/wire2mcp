@@ -101,12 +101,25 @@ export WIRE2MCP_SIGNER_CMD="python3 ./sign_request.py"
 
 ## 凭据热加载与过期刷新钩子
 
-生成的 Python / TypeScript 客户端和 MCP Server 支持两个可选环境变量，方便长驻会话更新凭据：
+生成的 Python / TypeScript 客户端和 MCP Server 支持三个可选环境变量，方便长驻会话更新凭据：
 
 - `WIRE2MCP_ENV_FILE`：指向 `.env` 文件（例如 `.env.local`）。每次带凭据请求前按文件修改时间（mtime）热加载最新 `WIRE2MCP_*` 变量，无需重启 MCP Server。
 - `WIRE2MCP_AUTH_REFRESH_CMD`：当带凭据请求返回 `401`、`403` 或跳转到登录/passport 页面时触发一次外部刷新命令。
+- `WIRE2MCP_AUTH_FAILURE_REGEX`：可选正则，用于匹配响应体。适用于 HTTP `200` 但业务体返回登录失效码（例如 `"code": 500`）的接口，命中后同样触发刷新并重试一次。
 
 命令从 `stdin` 接收 `{"tool", "status", "url", "location", "env_file"}` JSON，可以直接回写 `WIRE2MCP_ENV_FILE`（例如对接 OAuth2 refresh、SSO CLI 或人工登录刷新），或在 `stdout` 输出 `{"env": {"WIRE2MCP_...": "..."}}`；退出码为 `0` 时客户端自动重载凭据并重试一次。
+
+### 结合 captcha-omni 的验证码登录桥
+
+[`scripts/wire2mcp_captcha_bridge.py`](scripts/wire2mcp_captcha_bridge.py) 是给「会话 Cookie 过期 + 登录带图形验证码」站点的参考刷新器：它驱动已有 `ego-browser` 配置打开登录页，遇到图片验证码时调用本地 `captcha-omni` HTTP 服务（`CAPTCHA_OMNI_URL`，默认 `http://100.92.221.7:8790`）识别，随后把新的会话 Cookie 与会话级 `Random-Str` 请求头原子写入 `WIRE2MCP_ENV_FILE` 并按钩子协议输出。
+
+```bash
+export WIRE2MCP_ENV_FILE="$PWD/out/.env.local"
+export WIRE2MCP_AUTH_FAILURE_REGEX='"code"[[:space:]]*:[[:space:]]*500'
+export WIRE2MCP_AUTH_REFRESH_CMD="python3 /绝对路径/wire2mcp/scripts/wire2mcp_captcha_bridge.py"
+```
+
+桥接脚本优先使用浏览器里保存的登录凭据；表单为空时读取 `HQEW_USERNAME` / `HQEW_PASSWORD`。`--login-url`、`--target-url`、`--cookie-name`、请求头/环境变量名与验证码选项均可配置；表单选择器针对华强电子网登录页。
 
 ## 开发与测试
 

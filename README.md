@@ -162,10 +162,11 @@ The hook prints updated `headers` (and optional `url` or `body` / `body_base64`)
 
 ## Credential hot-reload and auth-refresh hooks
 
-Generated Python and TypeScript clients and MCP servers support two optional environment variables for long-lived sessions:
+Generated Python and TypeScript clients and MCP servers support three optional environment variables for long-lived sessions:
 
 - `WIRE2MCP_ENV_FILE`: path to a `.env` file (such as `.env.local`). Before each authenticated request, the client checks the file's modification time and reloads updated `WIRE2MCP_*` variables without restarting the MCP server.
 - `WIRE2MCP_AUTH_REFRESH_CMD`: external command invoked once when an authenticated request returns `401`, `403`, or a login/passport redirect (`3xx` or redirected login URL).
+- `WIRE2MCP_AUTH_FAILURE_REGEX`: optional regular expression matched against the response body. Use it for APIs that signal an expired session with HTTP `200` plus a business error code (for example `"code": 500`); a match triggers the same refresh-and-retry flow.
 
 `WIRE2MCP_AUTH_REFRESH_CMD` receives request context on `stdin`:
 
@@ -180,6 +181,18 @@ Generated Python and TypeScript clients and MCP servers support two optional env
 ```
 
 The command can either update `WIRE2MCP_ENV_FILE` in place (for example via an OAuth2 refresh flow, SSO CLI, or interactive login) or print `{"env": {"WIRE2MCP_...": "..."}}` to `stdout`. On exit code `0`, the client reloads credentials and retries the request once.
+
+### Captcha-assisted browser refresh (captcha-omni bridge)
+
+[`scripts/wire2mcp_captcha_bridge.py`](scripts/wire2mcp_captcha_bridge.py) is a reference refresher for sites whose session cookie expires and whose login asks for an image validation code. It drives the logged-in `ego-browser` profile to open the login page, asks the local `captcha-omni` HTTP service (`CAPTCHA_OMNI_URL`, default `http://100.92.221.7:8790`) to read the image captcha when shown, then extracts the fresh session cookie and per-session `Random-Str` header into `WIRE2MCP_ENV_FILE` and the hook protocol output.
+
+```bash
+export WIRE2MCP_ENV_FILE="$PWD/out/.env.local"
+export WIRE2MCP_AUTH_FAILURE_REGEX='"code"[[:space:]]*:[[:space:]]*500'
+export WIRE2MCP_AUTH_REFRESH_CMD="python3 /absolute/path/to/wire2mcp/scripts/wire2mcp_captcha_bridge.py"
+```
+
+The bridge relies on the browser's saved credentials, or on `HQEW_USERNAME` / `HQEW_PASSWORD` when the login form is empty. `--login-url`, `--target-url`, `--cookie-name`, header/env names, and captcha options are configurable; the form selectors are specific to the HQEW login page.
 
 ## Security and safety guarantees
 

@@ -141,6 +141,8 @@ def _render_imports(
         straight.append("base64")
     if features["gzip"]:
         straight.append("gzip")
+    if features["auth_refresh"]:
+        straight.append("re")
     if features["signer"] or features["auth_refresh"]:
         straight.extend(["shlex", "subprocess"])
     if features["struct"]:
@@ -325,12 +327,21 @@ def _render_common_helpers(features: dict[str, bool]) -> list[str]:
                 '    _ENV_FILE_STATE["path"] = env_path',
                 '    _ENV_FILE_STATE["mtime_ns"] = mtime_ns',
                 "",
-                "def _should_refresh_auth(status: int, headers: dict[str, str]) -> bool:",
+                "def _should_refresh_auth(",
+                "    status: int, headers: dict[str, str], body: bytes = b\"\"",
+                ") -> bool:",
                 "    if status in (401, 403):",
                 "        return True",
                 "    if 300 <= status < 400:",
                 '        location = headers.get("location", "").lower()',
-                '        return any(tok in location for tok in ("login", "passport", "signin", "auth"))',
+                '        if any(tok in location for tok in ("login", "passport", "signin", "auth")):',
+                "            return True",
+                '    pattern = os.environ.get("WIRE2MCP_AUTH_FAILURE_REGEX", "").strip()',
+                "    if pattern and body:",
+                "        try:",
+                '            return re.search(pattern, body.decode("utf-8", errors="replace")) is not None',
+                "        except re.error:",
+                "            return False",
                 "    return False",
                 "",
                 "def _run_auth_refresh(",
@@ -1405,7 +1416,7 @@ def _render_endpoint(
             [
                 "        if (",
                 "            _attempt == 0",
-                "            and _should_refresh_auth(_status, _response_headers)",
+                "            and _should_refresh_auth(_status, _response_headers, _response_body)",
                 f"            and _run_auth_refresh({_py_str(tool_name)}, _status, _url, _response_headers)",
                 "        ):",
                 "            continue",
