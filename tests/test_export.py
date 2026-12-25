@@ -2668,3 +2668,289 @@ def test_mime_with_charset_and_baidu_analytics_cookie_name_do_not_false_positive
     assert looks_like_secret_token("text/html;charset=UTF-8") is False
     assert looks_like_secret_token("Hm_lvt_9c14e7a660000edd280005fedf9fec5c") is False
     assert looks_like_secret_token("Hm_lpvt_9c14e7a660000edd280005fedf9fec5c") is False
+
+
+def test_env_file_hot_reload_and_auth_refresh_clients_and_mcp(tmp_path: Path) -> None:
+    expected_token = {"value": "tok-v1-secret-9988"}
+
+    class _RefreshHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            parsed = urlsplit(self.path)
+            if parsed.path == "/passport/login":
+                body = b"<html><body>Please sign in</body></html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if parsed.path != "/api/v2/protected":
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            jar = SimpleCookie()
+            jar.load(self.headers.get("cookie", ""))
+            sess = jar["w2m_sess"].value if "w2m_sess" in jar else ""
+            query = parse_qs(parsed.query)
+            mode = query.get("mode", ["401"])[0]
+            if sess != expected_token["value"]:
+                if mode == "redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "/passport/login")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                payload = json.dumps({"error": "UNAUTHORIZED"}).encode("utf-8")
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            payload = json.dumps(
+                {"ok": True, "token_seen": sess, "mode": mode}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RefreshHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address[:2]
+    base_url = f"http://{host}:{port}"
+
+    spec = EndpointSpec(
+        endpoint_id="protected-refresh",
+        tool_name="get_protected",
+        description="Protected endpoint for env hot-reload and auth refresh tests",
+        method="GET",
+        base_url=base_url,
+        path_template="/api/v2/protected",
+        protocol="json",
+        request_content_type=None,
+        response_content_type="application/json",
+        graphql_operation=None,
+        graphql_query=None,
+        params=(
+            ParamSpec(
+                name="w2m_sess",
+                location="cookie",
+                kind="credential",
+                required=True,
+                schema=SchemaNode(kind="string"),
+                example_values=("tok-captured-initial-7788",),
+            ),
+            ParamSpec(
+                name="mode",
+                location="query",
+                kind="variable",
+                required=False,
+                schema=SchemaNode(kind="string"),
+                default_value="401",
+                example_values=("401",),
+            ),
+        ),
+        request_schema=None,
+        response_schema=None,
+        response_projection=(),
+        ablation=_ablation(),
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=True,
+        ),
+    )
+
+    out_dir = tmp_path / "refresh_bundle"
+    files = export_bundle([spec], out_dir, ExportConfig(runtime="both"))
+
+    # Toolchain checks on generated Python & TypeScript artifacts
+    ruff_proc = _run(
+        [
+            "ruff",
+            "check",
+            "--isolated",
+            "--select",
+            "E,F,W,I,B,UP,SIM",
+            "--ignore",
+            "E501",
+            str(files["client.py"]),
+            str(files["mcp_server.py"]),
+        ],
+        cwd=out_dir,
+    )
+    assert ruff_proc.returncode == 0, ruff_proc.stdout + ruff_proc.stderr
+    tsc_bin = shutil.which("tsc")
+    if tsc_bin is not None:
+        tsc_proc = _run(
+            [
+                tsc_bin,
+                "--noEmit",
+                "--strict",
+                "--target",
+                "ES2022",
+                "--module",
+                "ESNext",
+                "--moduleResolution",
+                "bundler",
+                str(files["client.ts"]),
+                str(files["mcp_server.ts"]),
+            ],
+            cwd=out_dir,
+        )
+        assert tsc_proc.returncode == 0, tsc_proc.stdout + tsc_proc.stderr
+
+    env_file = tmp_path / ".env.local"
+    refresh_file_script = tmp_path / "refresh_file.py"
+    refresh_file_script.write_text(
+        "import json, os, sys\n"
+        "payload = json.loads(sys.stdin.read())\n"
+        "assert payload['tool'] == 'get_protected'\n"
+        "assert payload['status'] == 401\n"
+        "target = payload['env_file']\n"
+        "with open(target, 'w', encoding='utf-8') as f:\n"
+        "    f.write(\"WIRE2MCP_COOKIE_W2M_SESS='tok-refreshed-401'\\n\")\n"
+        "st = os.stat(target)\n"
+        "os.utime(target, (st.st_atime + 5, st.st_mtime + 5))\n",
+        encoding="utf-8",
+    )
+    refresh_stdout_script = tmp_path / "refresh_stdout.py"
+    refresh_stdout_script.write_text(
+        "import json, sys\n"
+        "payload = json.loads(sys.stdin.read())\n"
+        "assert 'passport/login' in payload['location'], payload\n"
+        "print(json.dumps({'env': {'WIRE2MCP_COOKIE_W2M_SESS': 'tok-refreshed-302'}}))\n",
+        encoding="utf-8",
+    )
+
+    clean_env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("WIRE2MCP_")
+        and key.lower() not in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
+    }
+
+    try:
+        node_bin = shutil.which("node") or "node"
+
+        # 1. 401 -> refresh hook rewrites WIRE2MCP_ENV_FILE -> auto-retry succeeds
+        for runtime_cmd in (
+            [sys.executable, str(files["client.py"])],
+            [node_bin, str(files["client.ts"])],
+        ):
+            expected_token["value"] = "tok-refreshed-401"
+            env_file.write_text("WIRE2MCP_COOKIE_W2M_SESS='tok-stale-401'\n", encoding="utf-8")
+            run_env = dict(clean_env)
+            run_env["WIRE2MCP_ENV_FILE"] = str(env_file)
+            run_env["WIRE2MCP_AUTH_REFRESH_CMD"] = f"{sys.executable} {refresh_file_script}"
+            proc = _run(
+                [*runtime_cmd, "--call", "get_protected", "--args", '{"mode":"401"}'],
+                cwd=out_dir,
+                env=run_env,
+            )
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            data = json.loads(proc.stdout)
+            assert data == {"ok": True, "token_seen": "tok-refreshed-401", "mode": "401"}
+
+        # 2. 302 login redirect -> refresh hook returns {"env": {...}} on stdout -> auto-retry succeeds
+        for runtime_cmd in (
+            [sys.executable, str(files["client.py"])],
+            [node_bin, str(files["client.ts"])],
+        ):
+            expected_token["value"] = "tok-refreshed-302"
+            run_env = dict(clean_env)
+            run_env["WIRE2MCP_COOKIE_W2M_SESS"] = "tok-stale-302"
+            run_env["WIRE2MCP_AUTH_REFRESH_CMD"] = f"{sys.executable} {refresh_stdout_script}"
+            proc = _run(
+                [*runtime_cmd, "--call", "get_protected", "--args", '{"mode":"redirect"}'],
+                cwd=out_dir,
+                env=run_env,
+            )
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            data = json.loads(proc.stdout)
+            assert data == {"ok": True, "token_seen": "tok-refreshed-302", "mode": "redirect"}
+
+        # 3. Long-lived MCP server (Python & TypeScript) hot-reloads WIRE2MCP_ENV_FILE without restart
+        for server_cmd in (
+            [sys.executable, str(files["mcp_server.py"])],
+            [node_bin, str(files["mcp_server.ts"])],
+        ):
+            expected_token["value"] = "tok-hot-1"
+            env_file.write_text("WIRE2MCP_COOKIE_W2M_SESS='tok-hot-1'\n", encoding="utf-8")
+            run_env = dict(clean_env)
+            run_env["WIRE2MCP_ENV_FILE"] = str(env_file)
+            proc_mcp = subprocess.Popen(
+                server_cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                cwd=out_dir,
+                env=run_env,
+            )
+            try:
+                assert proc_mcp.stdin is not None and proc_mcp.stdout is not None
+                init_req = {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test", "version": "1.0"},
+                    },
+                }
+                proc_mcp.stdin.write(json.dumps(init_req) + "\n")
+                proc_mcp.stdin.flush()
+                init_resp = json.loads(proc_mcp.stdout.readline())
+                assert "result" in init_resp, init_resp
+
+                call_1 = {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "get_protected", "arguments": {"mode": "401"}},
+                }
+                proc_mcp.stdin.write(json.dumps(call_1) + "\n")
+                proc_mcp.stdin.flush()
+                resp_1 = json.loads(proc_mcp.stdout.readline())
+                assert resp_1["result"]["isError"] is False, resp_1
+                body_1 = json.loads(resp_1["result"]["content"][0]["text"])
+                assert body_1 == {"ok": True, "token_seen": "tok-hot-1", "mode": "401"}
+
+                # Rotate token on server & update .env.local while MCP server stays running
+                expected_token["value"] = "tok-hot-2"
+                env_file.write_text("WIRE2MCP_COOKIE_W2M_SESS='tok-hot-2'\n", encoding="utf-8")
+                st = os.stat(env_file)
+                os.utime(env_file, (st.st_atime + 5, st.st_mtime + 5))
+
+                call_2 = {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "get_protected", "arguments": {"mode": "401"}},
+                }
+                proc_mcp.stdin.write(json.dumps(call_2) + "\n")
+                proc_mcp.stdin.flush()
+                resp_2 = json.loads(proc_mcp.stdout.readline())
+                assert resp_2["result"]["isError"] is False, resp_2
+                body_2 = json.loads(resp_2["result"]["content"][0]["text"])
+                assert body_2 == {"ok": True, "token_seen": "tok-hot-2", "mode": "401"}
+            finally:
+                if proc_mcp.stdin is not None:
+                    proc_mcp.stdin.close()
+                proc_mcp.wait(timeout=5)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

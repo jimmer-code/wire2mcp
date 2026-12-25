@@ -76,6 +76,10 @@ _CLIENT_HELPER_NAMES = {
     "_method",
     "_trailers",
     "_raw",
+    "_attempt",
+    "_reload_env_file",
+    "_should_refresh_auth",
+    "_run_auth_refresh",
     "signer",
 }
 
@@ -137,7 +141,7 @@ def _render_imports(
         straight.append("base64")
     if features["gzip"]:
         straight.append("gzip")
-    if features["signer"]:
+    if features["signer"] or features["auth_refresh"]:
         straight.extend(["shlex", "subprocess"])
     if features["struct"]:
         straight.append("struct")
@@ -271,6 +275,106 @@ def _render_common_helpers(features: dict[str, bool]) -> list[str]:
             "",
         ]
     )
+    if features["auth_refresh"]:
+        lines.extend(
+            [
+                '_ENV_FILE_STATE: dict[str, Any] = {"path": "", "mtime_ns": -1}',
+                "",
+                "def _parse_env_line(raw_line: str) -> tuple[str, str] | None:",
+                "    line = raw_line.strip()",
+                '    if not line or line.startswith("#"):',
+                "        return None",
+                '    if line.startswith("export "):',
+                "        line = line[7:].strip()",
+                '    if "=" not in line:',
+                "        return None",
+                '    key, value = line.split("=", 1)',
+                "    key = key.strip()",
+                "    value = value.strip()",
+                "    if not key:",
+                "        return None",
+                "    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'\"', \"'\"}:",
+                "        quote_char = value[0]",
+                "        inner = value[1:-1]",
+                "        if quote_char == '\"':",
+                '            inner = inner.replace("\\\\n", "\\n").replace("\\\\r", "\\r").replace(\'\\\\"\', \'"\').replace("\\\\\\\\", "\\\\")',
+                "        else:",
+                "            inner = inner.replace(\"'\\\\''\", \"'\")",
+                "        value = inner",
+                "    return key, value",
+                "",
+                "def _reload_env_file(force: bool = False) -> None:",
+                '    env_path = os.environ.get("WIRE2MCP_ENV_FILE", "").strip()',
+                "    if not env_path or not os.path.isfile(env_path):",
+                "        return",
+                "    try:",
+                "        mtime_ns = os.stat(env_path).st_mtime_ns",
+                "    except OSError:",
+                "        return",
+                "    if (",
+                "        not force",
+                '        and _ENV_FILE_STATE["path"] == env_path',
+                '        and _ENV_FILE_STATE["mtime_ns"] == mtime_ns',
+                "    ):",
+                "        return",
+                '    with open(env_path, encoding="utf-8") as handle:',
+                "        for raw_line in handle:",
+                "            parsed = _parse_env_line(raw_line)",
+                "            if parsed is not None:",
+                "                os.environ[parsed[0]] = parsed[1]",
+                '    _ENV_FILE_STATE["path"] = env_path',
+                '    _ENV_FILE_STATE["mtime_ns"] = mtime_ns',
+                "",
+                "def _should_refresh_auth(status: int, headers: dict[str, str]) -> bool:",
+                "    if status in (401, 403):",
+                "        return True",
+                "    if 300 <= status < 400:",
+                '        location = headers.get("location", "").lower()',
+                '        return any(tok in location for tok in ("login", "passport", "signin", "auth"))',
+                "    return False",
+                "",
+                "def _run_auth_refresh(",
+                "    tool_name: str,",
+                "    status: int,",
+                "    url: str,",
+                "    headers: dict[str, str],",
+                ") -> bool:",
+                '    command = os.environ.get("WIRE2MCP_AUTH_REFRESH_CMD", "").strip()',
+                "    if not command:",
+                "        return False",
+                "    parts = shlex.split(command)",
+                "    if not parts:",
+                "        return False",
+                "    payload = {",
+                '        "tool": tool_name,',
+                '        "status": status,',
+                '        "url": url,',
+                '        "location": headers.get("location", ""),',
+                '        "env_file": os.environ.get("WIRE2MCP_ENV_FILE", ""),',
+                "    }",
+                "    completed = subprocess.run(",
+                "        parts,",
+                "        input=json.dumps(payload),",
+                "        capture_output=True,",
+                "        text=True,",
+                "        check=False,",
+                "    )",
+                "    if completed.returncode != 0:",
+                "        return False",
+                "    stdout = (completed.stdout or \"\").strip()",
+                "    if stdout:",
+                "        try:",
+                "            result = json.loads(stdout)",
+                "        except ValueError:",
+                "            result = None",
+                '        if isinstance(result, dict) and isinstance(result.get("env"), dict):',
+                '            for key, value in result["env"].items():',
+                "                os.environ[str(key)] = str(value)",
+                "    _reload_env_file(force=True)",
+                "    return True",
+                "",
+            ]
+        )
     if features["set_nested"]:
         lines.extend(
             [
@@ -1282,7 +1386,8 @@ def _render_endpoint(
     # Send
     engine = engine_for_spec(spec, config)
     engine_arg = f"{_py_str(engine)}, " if engines_both else ""
-    needs_headers = spec.protocol in {
+    has_creds = bool(spec_bindings)
+    needs_headers = has_creds or spec.protocol in {
         "protobuf",
         "grpc",
         "grpc-web",
@@ -1293,6 +1398,21 @@ def _render_endpoint(
     body.append(
         f"    _status, {header_var}, _response_body = _send({engine_arg}_method, _url, _headers, _body, _VERIFY_SSL)"
     )
+    if has_creds:
+        indented_body = ["    _reload_env_file()", "    _status = 0", "    _response_headers: dict[str, str] = {}", '    _response_body = b""', "    for _attempt in range(2):"]
+        indented_body.extend("    " + line for line in body)
+        indented_body.extend(
+            [
+                "        if (",
+                "            _attempt == 0",
+                "            and _should_refresh_auth(_status, _response_headers)",
+                f"            and _run_auth_refresh({_py_str(tool_name)}, _status, _url, _response_headers)",
+                "        ):",
+                "            continue",
+                "        break",
+            ]
+        )
+        body = indented_body
     body.append("    _check_status(_status, _response_body)")
 
     # Response
@@ -1595,6 +1715,7 @@ def _generate_python_module(
         for spec in spec_list
         for param in spec.params
     )
+    per_spec_bindings, bindings = build_credential_bindings(spec_list)
     features: dict[str, bool] = {
         "httpx": has_httpx,
         "curl": has_curl,
@@ -1602,6 +1723,7 @@ def _generate_python_module(
         "gzip": has_grpc,
         "struct": has_proto,
         "signer": signer_enabled,
+        "auth_refresh": bool(bindings),
         "sse": has_sse,
         "proto": has_proto,
         "grpc": has_grpc,
@@ -1610,7 +1732,6 @@ def _generate_python_module(
         "urlencode": has_query_or_form or has_dotted_body,
         "set_nested": has_dotted_body,
     }
-    per_spec_bindings, bindings = build_credential_bindings(spec_list)
     lines = _render_preamble(spec_list, config, mode, features, bindings)
     invoker_blocks: list[str] = []
     invoker_entries: list[tuple[str, str]] = []

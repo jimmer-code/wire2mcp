@@ -160,6 +160,27 @@ The generated client or MCP server writes a JSON object to the hook process's `s
 
 The hook prints updated `headers` (and optional `url` or `body` / `body_base64`) as JSON on `stdout` before the request is sent.
 
+## Credential hot-reload and auth-refresh hooks
+
+Generated Python and TypeScript clients and MCP servers support two optional environment variables for long-lived sessions:
+
+- `WIRE2MCP_ENV_FILE`: path to a `.env` file (such as `.env.local`). Before each authenticated request, the client checks the file's modification time and reloads updated `WIRE2MCP_*` variables without restarting the MCP server.
+- `WIRE2MCP_AUTH_REFRESH_CMD`: external command invoked once when an authenticated request returns `401`, `403`, or a login/passport redirect (`3xx` or redirected login URL).
+
+`WIRE2MCP_AUTH_REFRESH_CMD` receives request context on `stdin`:
+
+```json
+{
+  "tool": "get_order",
+  "status": 401,
+  "url": "https://api.example.com/v2/orders/123",
+  "location": "",
+  "env_file": "/path/to/.env.local"
+}
+```
+
+The command can either update `WIRE2MCP_ENV_FILE` in place (for example via an OAuth2 refresh flow, SSO CLI, or interactive login) or print `{"env": {"WIRE2MCP_...": "..."}}` to `stdout`. On exit code `0`, the client reloads credentials and retries the request once.
+
 ## Security and safety guarantees
 
 - **Credential isolation**: Detected credentials in headers, cookies, URL paths, query parameters, JSON/form bodies, GraphQL variables/inline literals, and Protobuf wire fields are mapped to `WIRE2MCP_*` environment variables and excluded from MCP `inputSchema` and `enum` definitions.

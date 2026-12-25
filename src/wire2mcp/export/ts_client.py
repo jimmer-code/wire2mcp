@@ -68,6 +68,10 @@ _TS_HELPER_NAMES = {
     "_signer_from_command",
     "_set_nested",
     "_has_header",
+    "_reload_env_file",
+    "_should_refresh_auth",
+    "_run_auth_refresh",
+    "_attempt",
     "path",
     "url",
     "headers",
@@ -142,6 +146,7 @@ def _render_ts_common_helpers(features: dict[str, bool]) -> list[str]:
         "  status: number;",
         "  headers: Record<string, string>;",
         "  body: Uint8Array;",
+        "  finalUrl: string;",
         "}",
         "",
         "function _isRecord(value: unknown): value is Record<string, unknown> {",
@@ -218,7 +223,12 @@ def _render_ts_common_helpers(features: dict[str, bool]) -> list[str]:
         "    responseHeaders[key.toLowerCase()] = value;",
         "  });",
         "  const responseBody = new Uint8Array(await response.arrayBuffer());",
-        "  return { status: response.status, headers: responseHeaders, body: responseBody };",
+        "  return {",
+        "    status: response.status,",
+        "    headers: responseHeaders,",
+        "    body: responseBody,",
+        "    finalUrl: response.url || url,",
+        "  };",
         "}",
         "",
         "function _check_status(status: number, body: Uint8Array): void {",
@@ -839,6 +849,209 @@ def _render_ts_common_helpers(features: dict[str, bool]) -> list[str]:
                 "",
             ]
         )
+    if features["signer"] or features["auth_refresh"]:
+        lines.extend(
+            [
+                "interface _SpawnSyncResult {",
+                "  stdout?: string | null;",
+                "  status?: number | null;",
+                "  error?: Error;",
+                "}",
+                "",
+                "interface _ChildProcessModule {",
+                "  spawnSync(",
+                "    command: string,",
+                "    args: readonly string[],",
+                "    options: { input: string; encoding: string },",
+                "  ): _SpawnSyncResult;",
+                "}",
+                "",
+                "function _split_command(command: string): string[] {",
+                "  const parts: string[] = [];",
+                '  let current = "";',
+                '  let quote: string | null = null;',
+                "  for (let index = 0; index < command.length; index += 1) {",
+                '    const ch = command[index] ?? "";',
+                "    if (quote !== null) {",
+                "      if (ch === quote) {",
+                "        quote = null;",
+                '      } else if (ch === "\\\\" && quote === \'"\' && index + 1 < command.length) {',
+                "        index += 1;",
+                '        current += command[index] ?? "";',
+                "      } else {",
+                "        current += ch;",
+                "      }",
+                "      continue;",
+                "    }",
+                '    if (ch === \'"\' || ch === "\'") {',
+                "      quote = ch;",
+                '    } else if (/\\s/.test(ch)) {',
+                "      if (current.length > 0) {",
+                "        parts.push(current);",
+                '        current = "";',
+                "      }",
+                "    } else {",
+                "      current += ch;",
+                "    }",
+                "  }",
+                "  if (current.length > 0) {",
+                "    parts.push(current);",
+                "  }",
+                "  return parts;",
+                "}",
+                "",
+            ]
+        )
+    if features["auth_refresh"]:
+        lines.extend(
+            [
+                "interface _FsStatResult {",
+                "  mtimeMs: number;",
+                "}",
+                "",
+                "interface _FsModule {",
+                "  existsSync(path: string): boolean;",
+                "  statSync(path: string): _FsStatResult;",
+                "  readFileSync(path: string, encoding: string): string;",
+                "}",
+                "",
+                'const _ENV_FILE_STATE: { path: string; mtimeMs: number } = { path: "", mtimeMs: -1 };',
+                "",
+                "function _parse_env_line(rawLine: string): [string, string] | null {",
+                "  let line = rawLine.trim();",
+                '  if (line.length === 0 || line.startsWith("#")) {',
+                "    return null;",
+                "  }",
+                '  if (line.startsWith("export ")) {',
+                "    line = line.slice(7).trim();",
+                "  }",
+                '  const eq = line.indexOf("=");',
+                "  if (eq <= 0) {",
+                "    return null;",
+                "  }",
+                "  const key = line.slice(0, eq).trim();",
+                "  let value = line.slice(eq + 1).trim();",
+                "  if (key.length === 0) {",
+                "    return null;",
+                "  }",
+                "  if (",
+                "    value.length >= 2 &&",
+                '    ((value.startsWith(\'"\') && value.endsWith(\'"\')) ||',
+                '      (value.startsWith("\'") && value.endsWith("\'")))',
+                "  ) {",
+                "    const quoteChar = value[0];",
+                "    let inner = value.slice(1, -1);",
+                '    if (quoteChar === \'"\') {',
+                '      inner = inner.replace(/\\\\n/g, "\\n").replace(/\\\\r/g, "\\r").replace(/\\\\"/g, \'"\').replace(/\\\\\\\\/g, "\\\\");',
+                "    } else {",
+                '      inner = inner.replace(/\'\\\\\'\'/g, "\'");',
+                "    }",
+                "    value = inner;",
+                "  }",
+                "  return [key, value];",
+                "}",
+                "",
+                "function _reload_env_file(force = false): void {",
+                '  const envPath = (process.env["WIRE2MCP_ENV_FILE"] ?? "").trim();',
+                "  if (envPath.length === 0) {",
+                "    return;",
+                "  }",
+                '  const fs = process.getBuiltinModule("node:fs") as _FsModule;',
+                "  if (!fs.existsSync(envPath)) {",
+                "    return;",
+                "  }",
+                "  let mtimeMs = -1;",
+                "  try {",
+                "    mtimeMs = fs.statSync(envPath).mtimeMs;",
+                "  } catch {",
+                "    return;",
+                "  }",
+                "  if (!force && _ENV_FILE_STATE.path === envPath && _ENV_FILE_STATE.mtimeMs === mtimeMs) {",
+                "    return;",
+                "  }",
+                '  const content = fs.readFileSync(envPath, "utf8");',
+                '  for (const rawLine of content.split(/\\r?\\n/)) {',
+                "    const parsed = _parse_env_line(rawLine);",
+                "    if (parsed !== null) {",
+                "      process.env[parsed[0]] = parsed[1];",
+                "    }",
+                "  }",
+                "  _ENV_FILE_STATE.path = envPath;",
+                "  _ENV_FILE_STATE.mtimeMs = mtimeMs;",
+                "}",
+                "",
+                "function _should_refresh_auth(",
+                "  status: number,",
+                "  headers: Record<string, string>,",
+                "  requestUrl: string,",
+                "  finalUrl: string,",
+                "): boolean {",
+                "  if (status === 401 || status === 403) {",
+                "    return true;",
+                "  }",
+                '  const tokens = ["login", "passport", "signin", "auth"];',
+                "  if (status >= 300 && status < 400) {",
+                '    const location = (headers["location"] ?? "").toLowerCase();',
+                "    return tokens.some((tok) => location.includes(tok));",
+                "  }",
+                "  if (finalUrl !== requestUrl) {",
+                "    const lowerFinal = finalUrl.toLowerCase();",
+                "    const lowerReq = requestUrl.toLowerCase();",
+                "    return tokens.some((tok) => lowerFinal.includes(tok) && !lowerReq.includes(tok));",
+                "  }",
+                "  return false;",
+                "}",
+                "",
+                "function _run_auth_refresh(",
+                "  toolName: string,",
+                "  status: number,",
+                "  url: string,",
+                "  headers: Record<string, string>,",
+                "  finalUrl: string,",
+                "): boolean {",
+                '  const command = (process.env["WIRE2MCP_AUTH_REFRESH_CMD"] ?? "").trim();',
+                "  if (command.length === 0) {",
+                "    return false;",
+                "  }",
+                "  const parts = _split_command(command);",
+                "  const executable = parts[0];",
+                "  if (executable === undefined) {",
+                "    return false;",
+                "  }",
+                '  const childProcess = process.getBuiltinModule("node:child_process") as _ChildProcessModule;',
+                "  const payload = {",
+                "    tool: toolName,",
+                "    status,",
+                "    url,",
+                '    location: headers["location"] ?? (finalUrl !== url ? finalUrl : ""),',
+                '    env_file: process.env["WIRE2MCP_ENV_FILE"] ?? "",',
+                "  };",
+                "  const completed = childProcess.spawnSync(executable, parts.slice(1), {",
+                "    input: JSON.stringify(payload),",
+                '    encoding: "utf8",',
+                "  });",
+                "  if (completed.error !== undefined || completed.status !== 0) {",
+                "    return false;",
+                "  }",
+                '  const stdout = (completed.stdout ?? "").trim();',
+                "  if (stdout.length > 0) {",
+                "    try {",
+                "      const parsed: unknown = JSON.parse(stdout);",
+                '      if (_isRecord(parsed) && _isRecord(parsed["env"])) {',
+                '        for (const [key, value] of Object.entries(parsed["env"])) {',
+                "          process.env[key] = String(value);",
+                "        }",
+                "      }",
+                "    } catch {",
+                "      // Ignore non-JSON stdout; command may have updated WIRE2MCP_ENV_FILE directly.",
+                "    }",
+                "  }",
+                "  _reload_env_file(true);",
+                "  return true;",
+                "}",
+                "",
+            ]
+        )
     if features["signer"]:
         lines.extend(
             [
@@ -857,27 +1070,13 @@ def _render_ts_common_helpers(features: dict[str, bool]) -> list[str]:
                 "  _SIGNER_HOOK = hook;",
                 "}",
                 "",
-                "interface _SpawnSyncResult {",
-                "  stdout?: string | null;",
-                "  status?: number | null;",
-                "  error?: Error;",
-                "}",
-                "",
-                "interface _ChildProcessModule {",
-                "  spawnSync(",
-                "    command: string,",
-                "    args: readonly string[],",
-                "    options: { input: string; encoding: string },",
-                "  ): _SpawnSyncResult;",
-                "}",
-                "",
                 "function _signer_from_command(): SignerHook | null {",
                 '  const command = process.env["WIRE2MCP_SIGNER_CMD"];',
                 "  if (command === undefined || command.length === 0) {",
                 "    return null;",
                 "  }",
                 "  return (request: SignedRequest): SignedRequest => {",
-                "    const parts = command.split(/\\s+/).filter((part) => part.length > 0);",
+                "    const parts = _split_command(command);",
                 "    const executable = parts[0];",
                 "    if (executable === undefined) {",
                 '      throw new Error("WIRE2MCP_SIGNER_CMD is empty");',
@@ -1015,6 +1214,8 @@ def _render_ts_endpoint(
         else:
             body.append(f"  const {var_name} = {access};")
 
+    has_credentials = any(param.kind == "credential" for param in spec.params)
+    req_start = len(body)
     path_params = [p for p in spec.params if p.location == "path"]
     path_literal = sanitize_path_template(spec)
     for param in path_params:
@@ -1386,10 +1587,37 @@ def _render_ts_endpoint(
             body.append(
                 f"  throw new Error({_js_str('Endpoint ' + tool_name + ' requires a dynamic request signature; enable signer support.')});"
             )
-    response_var = "response"
-    body.append(
-        f"  const {response_var} = await _send(method, url, headers, body, _VERIFY_SSL);"
-    )
+    if has_credentials:
+        req_lines = body[req_start:]
+        del body[req_start:]
+        body.append("  let response: _HttpResult | undefined;")
+        body.append("  for (let _attempt = 0; _attempt < 2; _attempt += 1) {")
+        body.append("    _reload_env_file();")
+        for req_line in req_lines:
+            body.append(f"  {req_line}")
+        body.append(
+            "    response = await _send(method, url, headers, body, _VERIFY_SSL);"
+        )
+        body.append("    if (")
+        body.append("      _attempt === 0 &&")
+        body.append(
+            "      _should_refresh_auth(response.status, response.headers, url, response.finalUrl) &&"
+        )
+        body.append(
+            f"      _run_auth_refresh({_js_str(tool_name)}, response.status, url, response.headers, response.finalUrl)"
+        )
+        body.append("    ) {")
+        body.append("      continue;")
+        body.append("    }")
+        body.append("    break;")
+        body.append("  }")
+        body.append(
+            '  if (response === undefined) { throw new Error("No HTTP response received"); }'
+        )
+    else:
+        body.append(
+            "  const response = await _send(method, url, headers, body, _VERIFY_SSL);"
+        )
     body.append("  _check_status(response.status, response.body);")
     fields_literal = _js_literal(list(response_fields))
 
@@ -1530,12 +1758,18 @@ def _generate_ts_module(
         for spec in spec_list
         for param in spec.params
     )
+    has_credentials = any(
+        param.kind == "credential"
+        for spec in spec_list
+        for param in spec.params
+    )
     features: dict[str, bool] = {
         "proto": has_proto,
         "grpc": has_grpc,
         "sse": has_sse,
         "projection": has_projection,
         "signer": signer_enabled,
+        "auth_refresh": has_credentials,
         "set_nested": has_dotted_body,
     }
     lines: list[str] = [
