@@ -50,12 +50,13 @@ _SIMPLE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _DOTTED_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$")
 _LOWER_SNAKE_RE = re.compile(r"^[a-z_][a-z0-9]*(?:_[a-z0-9]+)+$")
 _PASCAL_IDENT_RE = re.compile(r"^[A-Z][a-z]+(?:[A-Z][a-z]+)+$")
+_PASCAL_SEGMENT_RE = re.compile(r"[A-Z][a-z0-9]*")
 _CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9_./:+-])([A-Za-z0-9_][A-Za-z0-9_\-+/=.:?&@%]{15,})")
 _AUTH_HEADER_RE = re.compile(
     r"(?i)\bauthorization[\"']?\]?\s*[:=]\s*[\"']?\s*(?:bearer|basic)\s+([A-Za-z0-9._~+/=-]{4,})"
 )
-_COOKIE_HEADER_RE = re.compile(
-    r"(?i)\b(?:set-)?cookie[\"']?\]?\s*[:=]\s*[\"']?\s*([A-Za-z0-9_\-]+)=([^\s;'\"`]{4,})"
+_COOKIE_HEADER_START_RE = re.compile(
+    r"(?i)\b(?:set-)?cookie[\"']?\]?\s*[:=]\s*"
 )
 _PLACEHOLDER_VALUES = {
     "replace_me",
@@ -149,6 +150,17 @@ def has_secret_prefix(text: str) -> bool:
     )
 
 
+def _looks_like_pascal_code_identifier(token: str) -> bool:
+    if not token or not token[0].isupper():
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9]+", token):
+        return False
+    segments = _PASCAL_SEGMENT_RE.findall(token)
+    if len(segments) < 2:
+        return False
+    return any(len(segment) >= 3 and segment.isalpha() for segment in segments)
+
+
 def looks_like_secret_token(token: str) -> bool:
     if not token:
         return False
@@ -159,7 +171,7 @@ def looks_like_secret_token(token: str) -> bool:
         if token.lower().startswith(("sk_live_", "sk_test_", "ghp_", "gho_", "tok_", "rpc_sec_")):
             return is_secret_prefixed_token(token)
         return False
-    if _ENV_VAR_RE.match(token):
+    if _ENV_VAR_RE.match(token) or "__WIRE2MCP_" in token:
         return False
     if _MIME_RE.match(token):
         return False
@@ -176,7 +188,11 @@ def looks_like_secret_token(token: str) -> bool:
     )
     if prefixed:
         return shannon_entropy(token) >= 2.8 or any(char.isdigit() for char in token)
-    if _LOWER_SNAKE_RE.match(token) or _PASCAL_IDENT_RE.match(token):
+    if (
+        _LOWER_SNAKE_RE.match(token)
+        or _PASCAL_IDENT_RE.match(token)
+        or _looks_like_pascal_code_identifier(token)
+    ):
         return False
     if "-" in token and token == token.lower():
         hyphen_parts = token.split("-")
@@ -370,6 +386,32 @@ def _scan_token_candidate(token: str) -> list[str]:
     return []
 
 
+def _cookie_header_findings(text: str) -> list[str]:
+    for match in _COOKIE_HEADER_START_RE.finditer(text):
+        segment = text[match.end() :].splitlines()[0] if match.end() < len(text) else ""
+        for raw_pair in segment.split(";"):
+            pair = raw_pair.strip().strip("\"'")
+            if "=" not in pair:
+                continue
+            name, _, value = pair.partition("=")
+            name = name.strip().strip("\"'")
+            value = value.strip().strip("\"'")
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+                continue
+            if not value or value.startswith(("$", "{", "<", "%")):
+                continue
+            if "WIRE2MCP_" in value:
+                continue
+            if (
+                is_sensitive_param_name(name)
+                or has_secret_prefix(value)
+                or looks_like_secret_token(value)
+                or is_secret_like_text(value)
+            ):
+                return [f"hardcoded Cookie header literal at offset {match.start()}"]
+    return []
+
+
 def scan_for_leaked_secrets(
     text: str, forbidden_literals: Sequence[str] = ()
 ) -> list[str]:
@@ -388,11 +430,7 @@ def scan_for_leaked_secrets(
                 f"hardcoded Authorization header literal at offset {match.start()}"
             )
             break
-    for match in _COOKIE_HEADER_RE.finditer(text):
-        value = match.group(2)
-        if not value.startswith(("$", "{", "<", "%")):
-            findings.append(f"hardcoded Cookie header literal at offset {match.start()}")
-            break
+    findings.extend(_cookie_header_findings(text))
     for match in _KEY_VALUE_SECRET_RE.finditer(text):
         value = match.group("value")
         if not is_placeholder_secret_value(value):

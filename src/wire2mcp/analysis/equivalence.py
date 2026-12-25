@@ -287,17 +287,13 @@ def _grpc_equivalent(
     return True
 
 
-def responses_equivalent(
-    baseline_status: int,
+def bodies_equivalent(
     baseline_body: BodyPayload,
-    replay_status: int,
     replay_body: BodyPayload,
     volatile_paths: Sequence[str],
 ) -> bool:
-    """Compare status plus denoised business payload across JSON/SSE/Protobuf/gRPC/raw."""
+    """Compare denoised business payloads without requiring a replay status code."""
 
-    if baseline_status != replay_status:
-        return False
     volatile = set(volatile_paths)
 
     if (
@@ -345,4 +341,18 @@ def responses_equivalent(
     return baseline_body.raw == replay_body.raw
 
 
-__all__ = ["discover_volatile_paths", "responses_equivalent"]
+def responses_equivalent(
+    baseline_status: int,
+    baseline_body: BodyPayload,
+    replay_status: int,
+    replay_body: BodyPayload,
+    volatile_paths: Sequence[str],
+) -> bool:
+    """Compare status plus denoised business payload across JSON/SSE/Protobuf/gRPC/raw."""
+
+    if baseline_status != replay_status:
+        return False
+    return bodies_equivalent(baseline_body, replay_body, volatile_paths)
+
+
+__all__ = ["bodies_equivalent", "discover_volatile_paths", "responses_equivalent"]

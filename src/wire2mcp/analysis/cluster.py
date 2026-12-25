@@ -39,6 +39,9 @@ _UUID_RE = re.compile(
 _HEX_RE = re.compile(r"^[0-9a-fA-F]{8,}$")
 _NUMERIC_RE = re.compile(r"^\d+$")
 _PREFIXED_ID_RE = re.compile(r"^([A-Za-z][A-Za-z0-9]{1,7})[_-]([A-Za-z0-9]{2,})$")
+_SECRET_PATH_SEGMENT_RE = re.compile(
+    r"^(?:sk_live_|sk_test_|tok_|rpc_sec_|ghp_|gho_|github_pat_|xoxb-|xoxp-|AKIA|w2m_[A-Za-z0-9]*[0-9])"
+)
 _GENERIC_PREV = {
     "api",
     "rest",
@@ -146,6 +149,8 @@ def _context_param_name(parts: list[str], index: int) -> str | None:
 def _classify_segment(segment: str, parts: list[str], index: int) -> str | None:
     if segment.startswith("{") and segment.endswith("}") and len(segment) > 2:
         return segment[1:-1]
+    if _SECRET_PATH_SEGMENT_RE.match(segment):
+        return _context_param_name(parts, index) or ""
     prefixed = _PREFIXED_ID_RE.match(segment)
     if prefixed is not None and any(ch.isdigit() for ch in prefixed.group(2)):
         prefix = prefixed.group(1).lower()

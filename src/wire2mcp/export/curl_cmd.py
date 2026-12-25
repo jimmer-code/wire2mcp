@@ -120,6 +120,8 @@ def _variable_segments(
             default_text = quote(text, safe="") if encode_url else text
             env_name = "WIRE2MCP_ARG_" + env_fragment(param.name)
             return [_env(f"{env_name}:-{default_text}")]
+        encoded = quote(text, safe="") if encode_url else text
+        return [_literal(encoded)]
     return [_literal("<value>")]
 
 
@@ -206,6 +208,12 @@ def _request_body_mode(spec: EndpointSpec) -> str | None:
     return None
 
 
+def _skip_optional_variable(param: ParamSpec, *, sample_values: bool) -> bool:
+    if not sample_values and param.kind == "variable":
+        return not param.required and param.default_value is None
+    return False
+
+
 def _json_body_template(
     spec: EndpointSpec,
     bindings: Sequence[SecretBinding],
@@ -235,12 +243,18 @@ def _json_body_template(
                 value is not None and is_secret_like_text(str(value))
             ):
                 return "<value>"
-            if value is not None and _SAFE_DEFAULT_RE.match(str(value)):
+            if (
+                isinstance(value, str)
+                and _SAFE_DEFAULT_RE.match(value)
+                and value
+            ):
                 marker = f"__WIRE2MCP_ENV_{marker_index}__"
                 marker_index += 1
                 env_name = "WIRE2MCP_ARG_" + env_fragment(param.name)
                 env_values[marker] = f"{env_name}:-{value}"
                 return marker
+            if value is not None:
+                return value
             return "<value>"
         return value
 
@@ -255,6 +269,10 @@ def _json_body_template(
                 and not param.required
                 and param.default_value is None
                 and _first_value(param) is None
+            ):
+                continue
+            if param.kind == "variable" and _skip_optional_variable(
+                param, sample_values=sample_values
             ):
                 continue
             if param.kind == "variable" and sample_values and _first_value(param) is None:
@@ -278,14 +296,9 @@ def _json_body_template(
         for param in spec.params:
             if param.location != "body" or param.kind not in {"constant", "variable", "credential"}:
                 continue
-            if (
-                param.kind == "variable"
-                and not param.required
-                and param.default_value is None
-                and _first_value(param) is None
+            if param.kind == "variable" and _skip_optional_variable(
+                param, sample_values=sample_values
             ):
-                continue
-            if param.kind == "variable" and sample_values and _first_value(param) is None:
                 continue
             value = marker_for(_first_value(param), param)
             if value is None and param.kind == "constant":
@@ -320,6 +333,8 @@ def _form_body_parts(
     parts: list[list[Segment]] = []
     for param in spec.params:
         if param.location != "body" or param.kind not in {"constant", "variable", "credential"}:
+            continue
+        if _skip_optional_variable(param, sample_values=sample_values):
             continue
         value_segments = _value_segments(
             param,
@@ -400,6 +415,8 @@ def generate_curl_command(
                 header_args.append(_credential_header_arg(param, bindings))
                 header_names.add(param.name.lower())
             elif param.kind == "variable":
+                if _skip_optional_variable(param, sample_values=sample_values):
+                    continue
                 value_segments = _variable_segments(
                     param, sample_values=sample_values, encode_url=False
                 )
@@ -410,6 +427,8 @@ def generate_curl_command(
             if param.kind == "constant":
                 value_segments = _constant_segments(param, secrets)
             elif param.kind == "variable":
+                if _skip_optional_variable(param, sample_values=sample_values):
+                    continue
                 value_segments = _variable_segments(
                     param, sample_values=sample_values, encode_url=False
                 )
@@ -436,6 +455,8 @@ def generate_curl_command(
                     and not param.required
                     and param.default_value is None
                 ):
+                    continue
+                if _skip_optional_variable(param, sample_values=sample_values):
                     continue
                 value_segments = _variable_segments(
                     param, sample_values=sample_values, encode_url=True
@@ -531,6 +552,7 @@ def generate_curl_commands(specs: Sequence[EndpointSpec], config: ExportConfig) 
         lines.append(
             f': "${{{binding.env_var}:?missing {binding.env_var}}}"'
         )
+    lines.append('_wire2mcp_tool="${1:-}"')
     for spec_index, spec in enumerate(spec_list):
         tool_name = effective_tool_name(spec, config)
         lines.append("")
@@ -566,12 +588,26 @@ def generate_curl_commands(specs: Sequence[EndpointSpec], config: ExportConfig) 
         if missing:
             lines.append("# variable parameters need values before replay: " + ", ".join(missing))
         relevant = list(per_spec_bindings[spec_index].values())
-        lines.append(
-            generate_curl_command(
-                spec,
-                relevant,
-                insecure=insecure,
-                sample_values=False,
-            )
+        command = generate_curl_command(
+            spec,
+            relevant,
+            insecure=insecure,
+            sample_values=False,
         )
+        quoted_tool = shlex.quote(tool_name)
+        lines.append(
+            f'if [[ -z "$_wire2mcp_tool" || "$_wire2mcp_tool" == {quoted_tool} ]]; then'
+        )
+        lines.append(
+            "  printf '__WIRE2MCP_TOOL_BEGIN__:%s\\n' " + quoted_tool
+        )
+        lines.append(
+            "  "
+            + command
+            + " --write-out '\\n__WIRE2MCP_STATUS__:%{http_code}\\n'"
+        )
+        lines.append(
+            "  printf '__WIRE2MCP_TOOL_END__:%s\\n' " + quoted_tool
+        )
+        lines.append("fi")
     return "\n".join(lines) + "\n"

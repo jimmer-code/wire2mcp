@@ -44,6 +44,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ablate_parser.add_argument("--base-url", default=None)
     ablate_parser.add_argument("--insecure", action="store_true")
     ablate_parser.add_argument("--no-live", action="store_true")
+    ablate_parser.add_argument("--allow-mutations", action="store_true")
     ablate_parser.add_argument("--json", action="store_true", dest="json_output")
 
     export_parser = subparsers.add_parser(
@@ -60,6 +61,7 @@ def _build_parser() -> argparse.ArgumentParser:
     export_parser.add_argument("--base-url", default=None)
     export_parser.add_argument("--insecure", action="store_true")
     export_parser.add_argument("--no-live", action="store_true")
+    export_parser.add_argument("--allow-mutations", action="store_true")
     export_parser.add_argument("--fields", action="append", default=[])
     export_parser.add_argument("--prefix", default="")
     export_parser.add_argument("--verify", action="store_true")
@@ -72,6 +74,7 @@ def _build_parser() -> argparse.ArgumentParser:
     verify_parser.add_argument("--base-url", default=None)
     verify_parser.add_argument("--insecure", action="store_true")
     verify_parser.add_argument("--no-live", action="store_true")
+    verify_parser.add_argument("--allow-mutations", action="store_true")
     verify_parser.add_argument("--json", action="store_true", dest="json_output")
 
     capture_parser = subparsers.add_parser(
@@ -90,15 +93,20 @@ def _build_parser() -> argparse.ArgumentParser:
     tui_parser.add_argument("--base-url", default=None)
     tui_parser.add_argument("--insecure", action="store_true")
     tui_parser.add_argument("--no-live", action="store_true")
+    tui_parser.add_argument("--allow-mutations", action="store_true")
 
     return parser
 
 
 def _analyze(capture_file: Path, args: argparse.Namespace) -> tuple[list[Any], list[EndpointSpec]]:
     flows = load_flows(capture_file)
+    force_offline = getattr(args, "command", "") == "inspect"
     specs = analyze_flows(
         flows,
-        live_ablate=not bool(getattr(args, "no_live", False)),
+        live_ablate=False if force_offline else not bool(getattr(args, "no_live", False)),
+        allow_mutations=False
+        if force_offline
+        else bool(getattr(args, "allow_mutations", False)),
         base_url_override=getattr(args, "base_url", None),
         verify_ssl=not bool(getattr(args, "insecure", False)),
     )

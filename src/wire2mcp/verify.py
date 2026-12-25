@@ -12,16 +12,16 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
-from wire2mcp.analysis.equivalence import responses_equivalent
+from wire2mcp.analysis.equivalence import bodies_equivalent
 from wire2mcp.codecs import decode_body
 from wire2mcp.export import (
     SecretLeakError,
     assert_no_leaks,
     extract_secret_bindings,
-    generate_curl_command,
 )
+from wire2mcp.export._common import env_fragment
 from wire2mcp.ir import BodyPayload, EndpointSpec, ParamSpec, SecretBinding, SseEvent
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -33,7 +33,6 @@ _GENERATED_FILES = (
     "commands.sh",
     ".env.example",
 )
-_CURL_STATUS_MARKER = "__WIRE2MCP_STATUS__:"
 _TOOL_COMMENT_RE = re.compile(r"^# tool:\s*(\S+)\s*$")
 
 
@@ -213,28 +212,36 @@ def _sse_body_from_client(events: Any) -> BodyPayload | None:
 
 def _payload_from_client_output(
     spec: EndpointSpec, output: Any
-) -> tuple[int, BodyPayload] | None:
+) -> tuple[int | None, BodyPayload] | None:
+    """Convert generated client/MCP output without inventing a replay status code."""
+
     protocol = spec.protocol
     if protocol in {"json", "graphql", "form"}:
-        return spec.sample_response_status, _json_body(output)
+        if output is None or output == "" or output == {} or output == []:
+            return None
+        return None, _json_body(output)
     if protocol == "sse":
+        if not isinstance(output, list) or not output:
+            return None
         body = _sse_body_from_client(output)
         if body is None:
             return None
-        return spec.sample_response_status, body
+        return None, body
     if protocol == "text":
-        if not isinstance(output, str):
+        if not isinstance(output, str) or output == "":
             return None
-        return spec.sample_response_status, decode_body(
+        return None, decode_body(
             output.encode("utf-8"), spec.response_content_type or "text/plain"
         )
     if not isinstance(output, dict):
         return None
     output_map: dict[str, Any] = dict(output)  # type: ignore[arg-type]
     status_raw = output_map.get("status_code")
-    status = int(status_raw) if isinstance(status_raw, int) else spec.sample_response_status
+    if not isinstance(status_raw, int):
+        return None
+    status = status_raw
     raw_b64 = output_map.get("base64")
-    if not isinstance(raw_b64, str):
+    if not isinstance(raw_b64, str) or not raw_b64:
         return None
     try:
         raw = base64.b64decode(raw_b64)
@@ -250,14 +257,19 @@ def _payload_from_client_output(
 
 def _compare_payload(
     spec: EndpointSpec,
-    status: int,
+    status: int | None,
     payload: BodyPayload,
+    *,
+    require_status: bool = False,
 ) -> tuple[bool, str]:
     baseline_status, baseline = _baseline_payload(spec)
-    if status != baseline_status:
+    if status is None:
+        if require_status:
+            return False, "missing actual replay status"
+    elif status != baseline_status:
         return False, f"status mismatch: expected {baseline_status}, got {status}"
     volatile = spec.volatile_response_paths
-    if responses_equivalent(baseline_status, baseline, status, payload, volatile):
+    if bodies_equivalent(baseline, payload, volatile):
         return True, "equivalent"
     return False, _equivalence_detail(baseline, payload, volatile)
 
@@ -290,7 +302,7 @@ def _run_client_python(
     *,
     insecure: bool,
     timeout: float,
-) -> tuple[int, BodyPayload] | None:
+) -> tuple[int | None, BodyPayload] | None:
     script = out_dir / "client.py"
     if not script.exists():
         return None
@@ -326,7 +338,7 @@ def _run_client_ts(
     *,
     insecure: bool,
     timeout: float,
-) -> tuple[int, BodyPayload] | None:
+) -> tuple[int | None, BodyPayload] | None:
     script = out_dir / "client.ts"
     if not script.exists():
         return None
@@ -353,43 +365,102 @@ def _run_client_ts(
     return converted
 
 
+def _variable_env(spec: EndpointSpec) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for param in spec.params:
+        if param.kind != "variable":
+            continue
+        value = _sample_value(param)
+        if value is None:
+            continue
+        if isinstance(value, bool):
+            text = "true" if value else "false"
+        elif isinstance(value, (dict, list)):
+            text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        else:
+            text = str(value)
+        if param.location in {"path", "query"}:
+            text = quote(text, safe="")
+        env["WIRE2MCP_ARG_" + env_fragment(param.name)] = text
+    return env
+
+
+def _parse_tool_output(tool_name: str, stdout: bytes) -> tuple[int, bytes]:
+    begin_marker = f"__WIRE2MCP_TOOL_BEGIN__:{tool_name}\n".encode()
+    end_marker = f"__WIRE2MCP_TOOL_END__:{tool_name}\n".encode()
+    status_marker = b"\n__WIRE2MCP_STATUS__:"
+    begin_index = stdout.find(begin_marker)
+    if begin_index < 0:
+        raise RuntimeError(f"commands.sh output missing begin marker for {tool_name}")
+    body_start = begin_index + len(begin_marker)
+    status_index = stdout.find(status_marker, body_start)
+    if status_index < 0:
+        raise RuntimeError(f"commands.sh output missing status marker for {tool_name}")
+    body_raw = stdout[body_start:status_index]
+    status_start = status_index + len(status_marker)
+    status_end = stdout.find(b"\n", status_start)
+    if status_end < 0:
+        raise RuntimeError(f"commands.sh output missing status terminator for {tool_name}")
+    try:
+        status = int(stdout[status_start:status_end].strip())
+    except ValueError as exc:
+        raise RuntimeError(f"commands.sh status unparseable for {tool_name}") from exc
+    trailing = stdout[status_end + 1 :]
+    if not trailing.startswith(end_marker):
+        raise RuntimeError(f"commands.sh output missing end marker for {tool_name}")
+    return status, body_raw
+
+
 def _run_curl(
     spec: EndpointSpec,
-    bindings: Sequence[SecretBinding],
+    tool_name: str,
     out_dir: Path,
     env: Mapping[str, str],
     *,
     insecure: bool,
     timeout: float,
 ) -> tuple[int, BodyPayload]:
-    command = generate_curl_command(spec, bindings, insecure=insecure)
-    if _is_loopback_url(spec.base_url) and "--noproxy" not in command:
-        command = command.replace("curl ", "curl --noproxy '*' ", 1)
-    if insecure and " -k" not in command and "--insecure" not in command:
-        command = command.replace("curl ", "curl -k ", 1)
-    command = command + f" --write-out '\\n{_CURL_STATUS_MARKER}%{{http_code}}'"
-    result = _run(
-        ["bash", "-c", command],
-        cwd=out_dir,
-        env=env,
-        timeout=timeout,
-        text=False,
+    commands_path = out_dir / "commands.sh"
+    if not commands_path.is_file():
+        raise RuntimeError("commands.sh missing from exported bundle")
+    run_env = dict(env)
+    run_env.update(_variable_env(spec))
+    use_config = insecure or _is_loopback_url(spec.base_url)
+    temp_context = (
+        tempfile.TemporaryDirectory(prefix="wire2mcp-curl-")
+        if use_config
+        else None
     )
-    raw_stdout: bytes = result.stdout
-    raw_stderr: bytes = result.stderr
-    if result.returncode != 0:
-        detail = (raw_stdout + raw_stderr).decode("utf-8", "replace")
-        raise RuntimeError(f"curl exited {result.returncode}: {_truncate(detail)}")
-    marker = _CURL_STATUS_MARKER.encode("ascii")
-    if marker not in raw_stdout:
-        raise RuntimeError("curl output missing status marker")
-    body_raw, status_raw = raw_stdout.rsplit(marker, 1)
-    if body_raw.endswith(b"\n"):
-        body_raw = body_raw[:-1]
     try:
-        status = int(status_raw.strip())
-    except ValueError as exc:
-        raise RuntimeError(f"curl status unparseable: {status_raw!r}") from exc
+        if temp_context is not None:
+            curl_home = Path(temp_context.name)
+            config_lines: list[str] = []
+            if insecure:
+                config_lines.append("insecure")
+            if _is_loopback_url(spec.base_url):
+                config_lines.append('noproxy = "*"')
+            config_text = "\n".join(config_lines) + "\n"
+            (curl_home / ".curlrc").write_text(config_text, encoding="utf-8")
+            (curl_home / "curlrc").write_text(config_text, encoding="utf-8")
+            run_env["CURL_HOME"] = str(curl_home)
+            run_env["XDG_CONFIG_HOME"] = str(curl_home)
+            run_env["HOME"] = str(curl_home)
+        result = _run(
+            ["bash", str(commands_path), tool_name],
+            cwd=out_dir,
+            env=run_env,
+            timeout=timeout,
+            text=False,
+        )
+    finally:
+        if temp_context is not None:
+            temp_context.cleanup()
+    if result.returncode != 0:
+        detail = (result.stdout + result.stderr).decode("utf-8", "replace")
+        raise RuntimeError(
+            f"commands.sh exited {result.returncode} for {tool_name}: {_truncate(detail)}"
+        )
+    status, body_raw = _parse_tool_output(tool_name, result.stdout)
     body = decode_body(body_raw, spec.response_content_type, is_request=False)
     return status, body
 
@@ -595,6 +666,24 @@ def _verify_mcp_server(
         return replay_checks, leak_checks
 
     stdout_lines = [line for line in result.stdout.splitlines() if line.strip()]
+    if result.returncode != 0:
+        err_detail = _combined_output(result)
+        if not err_detail:
+            err_detail = f"server exited {result.returncode}"
+        for tool_name in non_dynamic_names:
+            replay_checks.append(
+                ArtifactCheck(server_name, tool_name, False, f"server failed: {err_detail}")
+            )
+        leak_checks.append(
+            ArtifactCheck(
+                f"leak_scan:{server_name}",
+                "tools/list",
+                False,
+                f"server failed: {err_detail}",
+            )
+        )
+        return replay_checks, leak_checks
+
     responses: dict[int, dict[str, Any]] = {}
     raw_by_id: dict[int, str] = {}
     for line in stdout_lines:
@@ -610,12 +699,7 @@ def _verify_mcp_server(
             responses[raw_id] = response_map
             raw_by_id[raw_id] = line
 
-    if result.returncode != 0:
-        err_detail = _combined_output(result)
-        if not err_detail:
-            err_detail = f"server exited {result.returncode}"
-    else:
-        err_detail = ""
+    err_detail = ""
 
     tools_list_response = responses.get(2)
     tools_schema: Any = None
@@ -752,6 +836,16 @@ def _verify_mcp_server(
             )
             continue
         status, payload_body = converted
+        if status is None and spec.protocol in {"protobuf", "grpc", "grpc-web", "grpc-web-text", "binary"}:
+            replay_checks.append(
+                ArtifactCheck(
+                    server_name,
+                    tool_name,
+                    False,
+                    "missing actual replay status",
+                )
+            )
+            continue
         passed, detail = _compare_payload(spec, status, payload_body)
         replay_checks.append(
             ArtifactCheck(server_name, tool_name, passed, detail)
@@ -792,7 +886,7 @@ def verify_exported_bundle(
 
     required_missing = [
         name
-        for name in ("client.py", "client.ts")
+        for name in ("client.py", "client.ts", "commands.sh")
         if not (directory / name).is_file()
     ]
     if not any(
@@ -875,17 +969,23 @@ def verify_exported_bundle(
         try:
             status, payload = _run_curl(
                 spec,
-                bindings,
+                tool_name,
                 directory,
                 env,
                 insecure=insecure,
                 timeout=timeout,
             )
-            passed, detail = _compare_payload(spec, status, payload)
-            replay_checks.append(ArtifactCheck("curl", tool_name, passed, detail))
+            passed, detail = _compare_payload(
+                spec, status, payload, require_status=True
+            )
+            replay_checks.append(
+                ArtifactCheck("commands.sh", tool_name, passed, detail)
+            )
         except Exception as exc:
             replay_checks.append(
-                ArtifactCheck("curl", tool_name, False, _truncate(str(exc)))
+                ArtifactCheck(
+                    "commands.sh", tool_name, False, _truncate(str(exc))
+                )
             )
 
     for server_name in ("mcp_server.py", "mcp_server.ts"):
