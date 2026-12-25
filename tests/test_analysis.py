@@ -1,28 +1,48 @@
 from __future__ import annotations
 
 import os
+import random
 import socket
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 import httpx
 import pytest
 
+import wire2mcp.analysis.ablate as ablate_module
 from wire2mcp.analysis import (
+    ablate_cluster,
     analyze_flows,
+    classify_cluster_params,
     cluster_flows,
     diagnose_tls_and_replay,
+    discover_volatile_paths,
     infer_schema_from_values,
     is_noise_flow,
     normalize_path,
     project_response,
+    responses_equivalent,
     send_request,
 )
+from wire2mcp.analysis.replay import ReplayResult
+from wire2mcp.codecs import decode_body
+from wire2mcp.codecs.protobuf import decode_protobuf, encode_protobuf
 from wire2mcp.ingest import load_flows
+from wire2mcp.ir import (
+    AblationReport,
+    BodyPayload,
+    CanonicalFlow,
+    CanonicalRequest,
+    CanonicalResponse,
+    EndpointCluster,
+    TlsDiagnosis,
+    WireField,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -126,6 +146,7 @@ def analyzed(
     specs = analyze_flows(
         flows,
         live_ablate=True,
+        allow_mutations=True,
         base_url_override=f"https://127.0.0.1:{server.h2_port}",
         verify_ssl=False,
     )
@@ -194,7 +215,7 @@ def test_orders_ablation_and_classification(analyzed: tuple[list[Any], list[Any]
     ablation = spec.ablation
     assert ablation.ran_live is True
     assert ablation.replay_verified is True
-    assert ablation.probe_count <= 22
+    assert ablation.probe_count <= 30
 
     required = {"x-app-client-id", "x-tenant-zone", "w2m_sess"}
     assert required <= set(ablation.kept_atoms)
@@ -286,7 +307,7 @@ def test_wallet_dynamic_signature_detection_and_classification(
     ablation = spec.ablation
     assert ablation.replay_verified is False
     assert ablation.signature.is_dynamic_signature is True
-    assert ablation.probe_count == 0
+    assert ablation.probe_count == 1
     assert {"x-timestamp", "x-nonce", "x-signature"} <= set(
         ablation.signature.candidate_headers
     )
@@ -520,3 +541,631 @@ def test_schema_inference_optional_nullable_union() -> None:
     assert {sub.kind for sub in union.union_types} == {"integer", "string"}
     json_schema = union.to_json_schema()
     assert "anyOf" in json_schema
+
+
+def _make_flow(
+    *,
+    flow_id: str = "flow-1",
+    method: str = "GET",
+    scheme: str = "http",
+    host: str = "127.0.0.1",
+    port: int = 80,
+    path: str = "/api/v2/test",
+    query: tuple[tuple[str, str], ...] = (),
+    headers: tuple[tuple[str, str], ...] = (),
+    cookies: tuple[tuple[str, str], ...] = (),
+    body_bytes: bytes | None = None,
+    body_content_type: str = "application/json",
+    response_status: int = 200,
+    response_body: bytes = b'{"ok":true}',
+    response_content_type: str = "application/json",
+    http_version: str = "HTTP/1.1",
+) -> CanonicalFlow:
+    body = (
+        BodyPayload()
+        if body_bytes is None
+        else decode_body(body_bytes, body_content_type, is_request=True)
+    )
+    url = f"{scheme}://{host}:{port}{path}"
+    if query:
+        url = f"{url}?{urlencode(list(query))}"
+    request = CanonicalRequest(
+        method=method,
+        url=url,
+        scheme=scheme,
+        host=host,
+        port=port,
+        path=path,
+        query=query,
+        http_version=http_version,
+        pseudo_headers=(),
+        headers=headers,
+        cookies=cookies,
+        body=body,
+    )
+    response = CanonicalResponse(
+        status_code=response_status,
+        reason="OK",
+        http_version=http_version,
+        headers=(),
+        trailers=(),
+        body=decode_body(response_body, response_content_type, is_request=False),
+    )
+    return CanonicalFlow(
+        flow_id=flow_id,
+        source="test",
+        started_at=0.0,
+        duration_ms=1.0,
+        request=request,
+        response=response,
+    )
+
+
+def _make_cluster(
+    flows: tuple[CanonicalFlow, ...] | list[CanonicalFlow],
+    *,
+    normalized_path: str | None = None,
+    path_param_names: tuple[str, ...] = (),
+    protocol: str = "json",
+    graphql_operation: str | None = None,
+    graphql_op_type: str | None = None,
+    method: str | None = None,
+) -> EndpointCluster:
+    flow_list = tuple(flows)
+    first = flow_list[0]
+    return EndpointCluster(
+        cluster_id="test-cluster",
+        method=method or first.request.method.upper(),
+        scheme=first.request.scheme,
+        host=first.request.host,
+        port=first.request.port,
+        normalized_path=normalized_path or first.request.path,
+        path_param_names=path_param_names,
+        protocol=protocol,  # type: ignore[arg-type]
+        graphql_operation=graphql_operation,
+        graphql_op_type=graphql_op_type,  # type: ignore[arg-type]
+        flows=flow_list,
+    )
+
+
+def _replay_result(
+    status: int,
+    body: bytes = b"",
+    content_type: str = "application/json",
+    error: str | None = None,
+) -> ReplayResult:
+    return ReplayResult(
+        status_code=status,
+        headers=(),
+        body_raw=body,
+        content_type=content_type,
+        http_version="HTTP/1.1",
+        engine="httpx",
+        error=error,
+    )
+
+
+def _tls_ok(status: int = 200) -> TlsDiagnosis:
+    return TlsDiagnosis(
+        requires_browser_tls=False,
+        recommended_engine="httpx",
+        reason="OK",
+        httpx_status=status,
+        httpx_error=None,
+        curl_cffi_status=None,
+    )
+
+
+def _empty_ablation(kept_atoms: tuple[str, ...] = ()) -> AblationReport:
+    return AblationReport(
+        ran_live=True,
+        total_candidates=len(kept_atoms),
+        kept_atoms=kept_atoms,
+        dropped_atoms=(),
+        probe_count=0,
+        volatile_response_paths=(),
+    )
+
+
+def test_credentials_classified_across_all_locations() -> None:
+    json_flow = _make_flow(
+        method="POST",
+        path="/api/v2/users/sk_live_path_secret",
+        query=(
+            ("api_key", "sk_live_query_secret"),
+            ("session", "abc"),
+            ("opaque", "sk_live_value_secret"),
+            ("page", "1"),
+        ),
+        headers=(
+            ("x-app-key", "k9Xp2mQ7"),
+            ("x-vendor-key", "k9Xp2mQ7"),
+            ("x-app-client-id", "w2m-web-prod-77"),
+            ("x-tenant-zone", "ap-east-2"),
+        ),
+        cookies=(
+            ("sessionid", "sess_123"),
+            ("sidebar_collapsed", "0"),
+        ),
+        body_bytes=b'{"password":"hunter2","opaque_credential":"sk_live_body_secret","note":"hello"}',
+    )
+    kept = (
+        "api_key",
+        "session",
+        "opaque",
+        "page",
+        "x-app-key",
+        "x-vendor-key",
+        "x-app-client-id",
+        "x-tenant-zone",
+        "sessionid",
+        "sidebar_collapsed",
+    )
+    json_cluster = _make_cluster(
+        [json_flow],
+        normalized_path="/api/v2/users/{token}",
+        path_param_names=("token",),
+    )
+    params = {
+        param.name: param
+        for param in classify_cluster_params(json_cluster, _empty_ablation(kept))
+    }
+    assert params["token"].location == "path"
+    assert params["token"].kind == "credential"
+    assert params["token"].env_var == "WIRE2MCP_TOKEN"
+    assert params["api_key"].location == "query"
+    assert params["api_key"].kind == "credential"
+    assert params["api_key"].env_var == "WIRE2MCP_API_KEY"
+    assert params["session"].kind == "credential"
+    assert params["opaque"].kind == "credential"
+    assert params["page"].kind == "variable"
+    assert params["x-app-key"].location == "header"
+    assert params["x-app-key"].kind == "credential"
+    assert params["x-app-key"].env_var == "WIRE2MCP_X_APP_KEY"
+    assert params["x-vendor-key"].kind == "credential"
+    assert params["x-vendor-key"].env_var == "WIRE2MCP_X_VENDOR_KEY"
+    assert params["x-app-client-id"].kind == "constant"
+    assert params["x-tenant-zone"].kind == "constant"
+    assert params["sessionid"].location == "cookie"
+    assert params["sessionid"].kind == "credential"
+    assert params["sessionid"].env_var == "WIRE2MCP_SESSIONID"
+    assert params["sidebar_collapsed"].kind == "constant"
+    assert params["password"].location == "body"
+    assert params["password"].kind == "credential"
+    assert params["password"].env_var == "WIRE2MCP_PASSWORD"
+    assert params["opaque_credential"].kind == "credential"
+    assert params["opaque_credential"].env_var == "WIRE2MCP_OPAQUE_CREDENTIAL"
+    assert params["note"].kind == "variable"
+
+    form_flow = _make_flow(
+        method="POST",
+        path="/api/v2/login",
+        body_bytes=b"client_secret=supersecret&name=alice",
+        body_content_type="application/x-www-form-urlencoded",
+    )
+    form_cluster = _make_cluster([form_flow], protocol="form")
+    form_params = {
+        param.name: param
+        for param in classify_cluster_params(form_cluster, _empty_ablation())
+    }
+    assert form_params["client_secret"].location == "body"
+    assert form_params["client_secret"].kind == "credential"
+    assert form_params["client_secret"].env_var == "WIRE2MCP_CLIENT_SECRET"
+    assert form_params["name"].kind == "variable"
+
+    gql_body = (
+        b'{"query":"query Q($accessToken: String!) { viewer }",'
+        b'"operationName":"Q","variables":{"accessToken":"sk_live_gql","limit":5}}'
+    )
+    gql_flow = _make_flow(
+        method="POST",
+        path="/api/v2/graphql",
+        body_bytes=gql_body,
+    )
+    gql_cluster = _make_cluster(
+        [gql_flow],
+        protocol="graphql",
+        graphql_operation="Q",
+        graphql_op_type="query",
+    )
+    gql_params = {
+        param.name: param
+        for param in classify_cluster_params(gql_cluster, _empty_ablation())
+    }
+    assert gql_params["variables.accessToken"].kind == "credential"
+    assert gql_params["variables.accessToken"].env_var == "WIRE2MCP_VARIABLES_ACCESSTOKEN"
+    assert gql_params["variables.limit"].kind == "variable"
+
+    pb_raw = encode_protobuf(
+        [
+            WireField(field_number=1, wire_type=2, raw_value=b"hello"),
+            WireField(
+                field_number=2,
+                wire_type=2,
+                raw_value=b"ghp_abcdefghijklmnopqrstuvwxyz012345",
+            ),
+            WireField(field_number=3, wire_type=0, raw_value=42),
+        ]
+    )
+    pb_flow = _make_flow(
+        method="POST",
+        path="/api/v2/rpc/QueryThing",
+        body_bytes=pb_raw,
+        body_content_type="application/x-protobuf",
+    )
+    pb_cluster = _make_cluster([pb_flow], protocol="protobuf")
+    pb_params = {
+        param.name: param
+        for param in classify_cluster_params(pb_cluster, _empty_ablation())
+    }
+    assert pb_params["field_1"].kind == "variable"
+    assert pb_params["field_2"].kind == "credential"
+    assert pb_params["field_2"].env_var == "WIRE2MCP_FIELD_2"
+    assert pb_params["field_3"].kind == "variable"
+
+
+def test_mutating_endpoints_skipped_without_allow_mutations(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_replay(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("live replay must not be sent for mutating endpoints")
+
+    def fail_send(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("live request must not be sent for mutating endpoints")
+
+    monkeypatch.setattr(ablate_module, "diagnose_tls_and_replay", fail_replay)
+    monkeypatch.setattr(ablate_module, "send_request", fail_send)
+
+    delete_cluster = _make_cluster(
+        [_make_flow(method="DELETE", path="/api/v2/orders/ord_1")]
+    )
+    put_cluster = _make_cluster([_make_flow(method="PUT", path="/api/v2/orders/ord_1")])
+    patch_cluster = _make_cluster(
+        [_make_flow(method="PATCH", path="/api/v2/orders/ord_1")]
+    )
+    transfer_cluster = _make_cluster(
+        [
+            _make_flow(
+                method="POST",
+                path="/api/v2/wallet/transfer",
+                body_bytes=b'{"to_account":"acct_1","amount_cents":100}',
+            )
+        ]
+    )
+    gql_mutation_flow = _make_flow(
+        method="POST",
+        path="/api/v2/graphql",
+        body_bytes=(
+            b'{"query":"mutation CreateIssueComment($id: ID!) { x }",'
+            b'"operationName":"CreateIssueComment","variables":{"id":"1"}}'
+        ),
+    )
+    gql_mutation_cluster = _make_cluster(
+        [gql_mutation_flow],
+        protocol="graphql",
+        graphql_operation="CreateIssueComment",
+        graphql_op_type="mutation",
+    )
+    skip_note = (
+        "Skipped live replay for mutating endpoint "
+        "(pass allow_mutations=True / --allow-mutations to test live)"
+    )
+    for cluster in (
+        delete_cluster,
+        put_cluster,
+        patch_cluster,
+        transfer_cluster,
+        gql_mutation_cluster,
+    ):
+        report = ablate_cluster(cluster, live=True)
+        assert report.probe_count == 0
+        assert report.ran_live is False
+        assert skip_note in report.notes
+
+
+def test_read_only_post_rpc_and_graphql_query_are_not_blocked(server: ServerPorts) -> None:
+    flows = load_flows(FIXTURES / "dirty_session.mitm")
+    clusters = cluster_flows(flows)
+    base_url = f"https://127.0.0.1:{server.h2_port}"
+    rpc_cluster = next(
+        cluster
+        for cluster in clusters
+        if cluster.normalized_path == "/api/v2/rpc/telemetry.v1.QueryMetrics"
+    )
+    rpc_report = ablate_cluster(
+        rpc_cluster,
+        live=True,
+        base_url_override=base_url,
+        verify_ssl=False,
+    )
+    assert rpc_report.ran_live is True
+    assert rpc_report.replay_verified is True
+    assert rpc_report.probe_count > 0
+
+    gql_query_cluster = next(
+        cluster
+        for cluster in clusters
+        if cluster.normalized_path == "/api/v2/graphql"
+        and cluster.graphql_operation == "GetProjectIssues"
+    )
+    gql_report = ablate_cluster(
+        gql_query_cluster,
+        live=True,
+        base_url_override=base_url,
+        verify_ssl=False,
+    )
+    assert gql_report.ran_live is True
+    assert gql_report.replay_verified is True
+
+
+def test_auth_downgrade_is_not_masked_as_volatile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_body = b'{"user":"alice","role":"admin","balance":900}'
+    live_body = b'{"user":"anonymous","role":"guest","balance":0}'
+    captured = decode_body(captured_body, "application/json", is_request=False)
+    live1 = decode_body(live_body, "application/json", is_request=False)
+    live2 = decode_body(live_body, "application/json", is_request=False)
+    volatile = discover_volatile_paths(live1, live2)
+    assert volatile == ()
+    assert responses_equivalent(200, captured, 200, live1, volatile) is False
+
+    flow = _make_flow(
+        path="/api/v2/account",
+        headers=(("authorization", "Bearer w2m_live_secret"),),
+        response_body=captured_body,
+    )
+    cluster = _make_cluster([flow])
+    monkeypatch.setattr(
+        ablate_module,
+        "diagnose_tls_and_replay",
+        lambda *args, **kwargs: (_replay_result(200, live_body), _tls_ok(200)),
+    )
+    calls: list[Any] = []
+
+    def fake_send(*args: Any, **kwargs: Any) -> ReplayResult:
+        calls.append((args, kwargs))
+        return _replay_result(200, live_body)
+
+    monkeypatch.setattr(ablate_module, "send_request", fake_send)
+    report = ablate_cluster(cluster, live=True)
+    assert report.replay_verified is False
+    assert report.volatile_response_paths == ()
+    assert "authorization" in report.kept_atoms
+    assert report.probe_count == 2
+    assert len(calls) == 1
+    assert any("captured baseline not reproduced" in note for note in report.notes)
+
+
+def test_recursive_protobuf_volatile_paths() -> None:
+    def make_body(child_value: bytes, sibling: int) -> BodyPayload:
+        child_payload = encode_protobuf(
+            [
+                WireField(field_number=1, wire_type=2, raw_value=child_value),
+                WireField(field_number=2, wire_type=0, raw_value=sibling),
+            ]
+        )
+        outer = encode_protobuf(
+            [
+                WireField(field_number=5, wire_type=2, raw_value=child_payload),
+                WireField(field_number=6, wire_type=2, raw_value=b"fixed"),
+            ]
+        )
+        return BodyPayload(protocol="protobuf", protobuf_fields=decode_protobuf(outer))
+
+    left = make_body(b"same", 1)
+    right = make_body(b"diff", 1)
+    assert discover_volatile_paths(left, right) == ("pb.5.1",)
+    assert responses_equivalent(200, left, 200, right, ("pb.5.1",)) is True
+    assert responses_equivalent(200, left, 200, right, ()) is False
+
+    sibling_changed = make_body(b"diff", 2)
+    assert responses_equivalent(200, left, 200, sibling_changed, ("pb.5.1",)) is False
+
+
+def test_expired_bearer_is_auth_rejected_not_dynamic_signature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    flow = _make_flow(
+        path="/api/v2/account",
+        headers=(("authorization", "Bearer w2m_expired_token"),),
+        response_body=b'{"user":"alice"}',
+    )
+    cluster = _make_cluster([flow])
+
+    def fail_send(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("no ablation request should be sent after baseline 401")
+
+    monkeypatch.setattr(
+        ablate_module,
+        "diagnose_tls_and_replay",
+        lambda *args, **kwargs: (
+            _replay_result(401, b'{"error":"session token expired"}'),
+            _tls_ok(401),
+        ),
+    )
+    monkeypatch.setattr(ablate_module, "send_request", fail_send)
+    report = ablate_cluster(cluster, live=True)
+    assert report.signature.is_dynamic_signature is False
+    assert report.signature.reason == "AUTH_REJECTED"
+    assert report.signature.baseline_status == 200
+    assert report.signature.replay_status == 401
+    assert report.probe_count == 1
+    assert report.replay_verified is False
+    assert any(
+        "likely expired credential, not dynamic signature" in note
+        for note in report.notes
+    )
+    assert any("ablation_probes=0; total_live_requests=1" in note for note in report.notes)
+
+
+def test_query_signature_candidates_detect_http_400(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    flow = _make_flow(
+        path="/api/v2/signed",
+        query=(("sign", "abc"), ("ts", "1700000000")),
+        response_body=b'{"ok":true}',
+    )
+    cluster = _make_cluster([flow])
+    monkeypatch.setattr(
+        ablate_module,
+        "diagnose_tls_and_replay",
+        lambda *args, **kwargs: (_replay_result(200, b'{"ok":true}'), _tls_ok(200)),
+    )
+    calls: list[Any] = []
+
+    def fake_send(*args: Any, **kwargs: Any) -> ReplayResult:
+        calls.append((args, kwargs))
+        return _replay_result(400, b'{"error":"signature mismatch"}')
+
+    monkeypatch.setattr(ablate_module, "send_request", fake_send)
+    report = ablate_cluster(cluster, live=True)
+    assert report.signature.is_dynamic_signature is True
+    assert report.signature.baseline_status == 200
+    assert report.signature.replay_status == 400
+    assert {"sign", "ts"} <= set(report.signature.candidate_query_params)
+    assert report.probe_count == 2
+    assert len(calls) == 1
+    assert any("ablation_probes=0; total_live_requests=2" in note for note in report.notes)
+
+    params = {
+        param.name: param
+        for param in classify_cluster_params(cluster, report)
+    }
+    assert params["sign"].location == "query"
+    assert params["sign"].kind == "dynamic_signature"
+    assert params["ts"].kind == "dynamic_signature"
+
+
+def test_header_and_body_signature_candidates_trigger_4xx(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    header_flow = _make_flow(
+        path="/api/v2/signed",
+        query=(("q", "1"),),
+        headers=(
+            ("x-signature", "deadbeef"),
+            ("x-timestamp", "1700000000"),
+            ("x-nonce", "n1"),
+        ),
+    )
+    header_cluster = _make_cluster([header_flow])
+    monkeypatch.setattr(
+        ablate_module,
+        "diagnose_tls_and_replay",
+        lambda *args, **kwargs: (_replay_result(200, b'{"ok":true}'), _tls_ok(200)),
+    )
+    monkeypatch.setattr(
+        ablate_module,
+        "send_request",
+        lambda *args, **kwargs: _replay_result(403, b'{"error":"bad signature"}'),
+    )
+    header_report = ablate_cluster(header_cluster, live=True)
+    assert header_report.signature.is_dynamic_signature is True
+    assert header_report.signature.replay_status == 403
+    assert {"x-signature", "x-timestamp", "x-nonce"} <= set(
+        header_report.signature.candidate_headers
+    )
+    assert header_report.probe_count == 2
+
+    body_flow = _make_flow(
+        method="POST",
+        path="/api/v2/signed",
+        body_bytes=b'{"sign":"abc","timestamp":"1","payload":"x"}',
+    )
+    body_cluster = _make_cluster([body_flow])
+    monkeypatch.setattr(
+        ablate_module,
+        "diagnose_tls_and_replay",
+        lambda *args, **kwargs: (_replay_result(200, b'{"ok":true}'), _tls_ok(200)),
+    )
+    monkeypatch.setattr(
+        ablate_module,
+        "send_request",
+        lambda *args, **kwargs: _replay_result(400, b'{"error":"bad nonce"}'),
+    )
+    body_report = ablate_cluster(body_cluster, live=True, allow_mutations=True)
+    assert body_report.signature.is_dynamic_signature is True
+    assert body_report.signature.replay_status == 400
+    assert {"sign", "timestamp"} <= set(body_report.signature.candidate_body_fields)
+    assert body_report.probe_count == 2
+
+
+def test_sample_two_only_header_and_cookie_preserved(server: ServerPorts) -> None:
+    flows = load_flows(FIXTURES / "dirty_session.mitm")
+    order_flow = next(
+        flow for flow in flows if flow.request.path == "/api/v2/orders/ord_9001"
+    )
+    second_flow = replace(
+        order_flow,
+        flow_id="orders-sample-2",
+        request=replace(
+            order_flow.request,
+            headers=order_flow.request.headers
+            + (("x-second-sample-required", "yes"),),
+            cookies=order_flow.request.cookies
+            + (("second_only_cookie", "present"),),
+        ),
+    )
+    clusters = cluster_flows([order_flow, second_flow])
+    assert len(clusters) == 1
+    report = ablate_cluster(
+        clusters[0],
+        live=True,
+        base_url_override=f"https://127.0.0.1:{server.h2_port}",
+        verify_ssl=False,
+    )
+    assert "x-second-sample-required" in report.kept_atoms
+    assert "second_only_cookie" in report.kept_atoms
+    assert "x-second-sample-required" not in report.dropped_atoms
+    assert "second_only_cookie" not in report.dropped_atoms
+    assert any("never ablated" in note for note in report.notes)
+
+
+def test_randomized_unknown_noise_headers_and_cookies_are_minimized(
+    server: ServerPorts,
+) -> None:
+    flows = load_flows(FIXTURES / "dirty_session.mitm")
+    order_flow = next(
+        flow for flow in flows if flow.request.path == "/api/v2/orders/ord_9001"
+    )
+    rnd = random.Random(20261225)
+    noise_headers = tuple(
+        (f"x-rnd-{rnd.randrange(16**6):06x}-{index}", f"nv{index}")
+        for index in range(40)
+    )
+    noise_cookies = tuple(
+        (f"ck_rnd_{rnd.randrange(16**6):06x}_{index}", f"cv{index}")
+        for index in range(30)
+    )
+    required_headers = (
+        ("x-app-client-id", "w2m-web-prod-77"),
+        ("x-tenant-zone", "ap-east-2"),
+    )
+    required_cookies = (("w2m_sess", "tok_9f8e7d6c5b4a3210fedcba9876543210"),)
+    noisy_flow = replace(
+        order_flow,
+        flow_id="orders-random-noise",
+        request=replace(
+            order_flow.request,
+            headers=required_headers + noise_headers,
+            cookies=required_cookies + noise_cookies,
+        ),
+    )
+    clusters = cluster_flows([noisy_flow])
+    assert len(clusters) == 1
+    report = ablate_cluster(
+        clusters[0],
+        live=True,
+        base_url_override=f"https://127.0.0.1:{server.h2_port}",
+        verify_ssl=False,
+    )
+    kept = set(report.kept_atoms)
+    noise_names = {name for name, _ in noise_headers} | {
+        name for name, _ in noise_cookies
+    }
+    assert {"x-app-client-id", "x-tenant-zone", "w2m_sess"} <= kept
+    assert noise_names.isdisjoint(kept)
+    assert noise_names <= set(report.dropped_atoms)
+    assert report.replay_verified is True
+    assert report.probe_count < len(noise_names)
+    assert report.probe_count < report.total_candidates * 3 // 4

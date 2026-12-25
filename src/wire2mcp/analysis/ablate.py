@@ -19,6 +19,7 @@ from wire2mcp.ir import (
     CanonicalFlow,
     EndpointCluster,
     SignatureDiagnosis,
+    TlsDiagnosis,
 )
 
 _EXCLUDED_HEADER_ATOMS = {
@@ -47,55 +48,24 @@ _BROWSER_NOISE_HEADERS = {
     "priority",
     "origin",
     "referer",
+    "upgrade-insecure-requests",
     "sec-ch-ua",
     "sec-ch-ua-mobile",
     "sec-ch-ua-platform",
     "sec-fetch-site",
     "sec-fetch-mode",
     "sec-fetch-dest",
-    "upgrade-insecure-requests",
-    "x-request-id",
+    "x-forwarded-for",
     "x-b3-traceid",
     "x-b3-spanid",
-    "x-b3-parentspanid",
-    "x-b3-sampled",
-    "x-b3-flags",
     "x-datadog-trace-id",
-    "x-datadog-parent-id",
-    "x-datadog-sampling-priority",
-    "x-forwarded-for",
-    "x-real-ip",
-    "x-client-viewport",
-    "x-device-memory",
-    "x-dpr",
-    "x-screen-width",
-    "x-screen-height",
-    "x-timezone",
-    "x-lang-pref",
-    "x-ab-bucket",
-    "x-ui-theme",
-    "if-none-match",
-    "if-modified-since",
-    "via",
-    "forwarded",
+    "x-request-id",
 }
 
 _ANALYTICS_NOISE_COOKIES = {
     "_ga",
     "_gid",
-    "_gat",
-    "_gcl_au",
     "_fbp",
-    "__utma",
-    "__utmb",
-    "__utmz",
-    "theme",
-    "sidebar_collapsed",
-    "ab_exp_01",
-    "utm_src",
-    "last_visit",
-    "consent_v2",
-    "csrf_stale",
 }
 
 _SIGNATURE_TERMS = (
@@ -106,6 +76,28 @@ _SIGNATURE_TERMS = (
     "timestamp",
     "hmac",
 )
+
+_STRONG_SIGNATURE_TERMS = (
+    "signature",
+    "replay",
+    "nonce",
+    "timestamp",
+    "hmac",
+)
+
+_READ_LIKE_PATH_TOKENS = ("query", "get", "list", "search", "fetch")
+
+_SKIP_MUTATION_NOTE = (
+    "Skipped live replay for mutating endpoint "
+    "(pass allow_mutations=True / --allow-mutations to test live)"
+)
+
+_DIAGNOSE_TWO_REQUEST_REASONS = {
+    "TLS_HANDSHAKE_REJECTED",
+    "TLS_JA3_WAF_BLOCK",
+    "CURL_CFFI_PROBE_FAILED",
+    "CURL_CFFI_STATUS_MISMATCH",
+}
 
 
 @dataclass(frozen=True)
@@ -156,6 +148,30 @@ def _cluster_atoms(cluster: EndpointCluster) -> list[str]:
     for flow in cluster.flows:
         combined.extend(_atoms_for_flow(flow))
     return _unique_in_order(combined)
+
+
+def _is_mutating_cluster(cluster: EndpointCluster) -> bool:
+    method = cluster.method.upper()
+    if method in {"GET", "HEAD", "OPTIONS"}:
+        return False
+    if method in {"DELETE", "PUT", "PATCH"}:
+        return True
+    if method == "POST":
+        if cluster.protocol == "graphql":
+            return cluster.graphql_op_type != "query"
+        if cluster.protocol in ("protobuf", "grpc", "grpc-web", "grpc-web-text"):
+            haystack = f"{cluster.normalized_path} {cluster.graphql_operation or ''}".lower()
+            return not any(token in haystack for token in _READ_LIKE_PATH_TOKENS)
+        return True
+    return True
+
+
+def _diagnose_request_count(tls: TlsDiagnosis) -> int:
+    if tls.reason == "PREFERRED_CURL_CFFI":
+        return 1
+    if tls.reason in _DIAGNOSE_TWO_REQUEST_REASONS:
+        return 2
+    return 1
 
 
 def _resolve_origin(flow: CanonicalFlow, base_url_override: str | None) -> tuple[str, str, int]:
@@ -260,6 +276,11 @@ def _has_signature_term(text: str) -> bool:
     return any(term in lower for term in _SIGNATURE_TERMS)
 
 
+def _has_strong_signature_term(text: str) -> bool:
+    lower = text.lower()
+    return any(term in lower for term in _STRONG_SIGNATURE_TERMS)
+
+
 def _signature_reason(text: str) -> str:
     lower = text.lower()
     if "expired" in lower:
@@ -281,7 +302,7 @@ def _signature_reason(text: str) -> str:
 
 def _is_signature_name(name: str) -> bool:
     lower = name.lower()
-    if lower in {"sign", "sig", "ts", "x-sign"}:
+    if lower in {"sign", "sig", "ts", "x-sign", "x-sig", "x-ts"}:
         return True
     return any(
         token in lower for token in ("signature", "timestamp", "nonce", "hmac")
@@ -355,6 +376,18 @@ def _mutation_probe_target(
     flow: CanonicalFlow,
 ) -> tuple[list[tuple[str, str]] | None, bytes | None]:
     body = flow.request.body
+    if body.protocol == "graphql" and body.graphql is not None and isinstance(
+        body.json_value, dict
+    ):
+        for key, value in body.graphql.variables.items():
+            if isinstance(value, (bool, int, float, str)):
+                mutated_vars = dict(body.graphql.variables)
+                mutated_vars[key] = _perturb_json_value(value)
+                envelope = dict(body.json_value)
+                envelope["variables"] = mutated_vars
+                raw = json.dumps(envelope, separators=(",", ":")).encode("utf-8")
+                return None, raw
+        return None, None
     if body.protocol == "json" and isinstance(body.json_value, dict):
         for key, value in body.json_value.items():
             if isinstance(value, (bool, int, float, str)):
@@ -392,19 +425,24 @@ def _static_report(
     *,
     notes: tuple[str, ...] = (),
     replay_verified: bool = False,
+    probe_count: int = 0,
+    volatile_response_paths: tuple[str, ...] = (),
+    tls: TlsDiagnosis | None = None,
+    ran_live: bool = True,
 ) -> AblationReport:
-    kept, dropped = _noise_filtered_atoms(atoms)
+    kept, _dropped = _noise_filtered_atoms(atoms)
     kept_set = set(kept)
     ordered_kept = tuple(atom for atom in atoms if atom in kept_set)
     ordered_dropped = tuple(atom for atom in atoms if atom not in kept_set)
     return AblationReport(
-        ran_live=True,
+        ran_live=ran_live,
         total_candidates=len(atoms),
         kept_atoms=ordered_kept,
         dropped_atoms=ordered_dropped,
-        probe_count=0,
-        volatile_response_paths=(),
+        probe_count=probe_count,
+        volatile_response_paths=volatile_response_paths,
         signature=signature or SignatureDiagnosis(),
+        tls=tls or TlsDiagnosis(),
         replay_verified=replay_verified,
         notes=notes,
     )
@@ -414,6 +452,7 @@ def ablate_cluster(
     cluster: EndpointCluster,
     *,
     live: bool = True,
+    allow_mutations: bool = False,
     base_url_override: str | None = None,
     verify_ssl: bool = True,
     timeout: float = 10.0,
@@ -435,6 +474,19 @@ def ablate_cluster(
             notes=("live ablation disabled; using static browser-noise heuristics only",),
         )
 
+    if not allow_mutations and _is_mutating_cluster(cluster):
+        kept, _dropped = _noise_filtered_atoms(atoms)
+        kept_set = set(kept)
+        return AblationReport(
+            ran_live=False,
+            total_candidates=len(atoms),
+            kept_atoms=tuple(atom for atom in atoms if atom in kept_set),
+            dropped_atoms=tuple(atom for atom in atoms if atom not in kept_set),
+            probe_count=0,
+            volatile_response_paths=(),
+            notes=(_SKIP_MUTATION_NOTE,),
+        )
+
     active_rep = [atom for atom in atoms if atom in set(_atoms_for_flow(rep))]
     full_atoms = frozenset(active_rep)
     built_base = _build_request(rep, full_atoms, base_url_override=base_url_override)
@@ -450,16 +502,30 @@ def ablate_cluster(
         captured_status=captured_status,
     )
     engine = "curl_cffi" if tls.recommended_engine == "curl_cffi" else "httpx"
+    total_live_requests = _diagnose_request_count(tls)
+    ablation_probes = 0
+
+    def _request_note() -> str:
+        return (
+            f"ablation_probes={ablation_probes}; "
+            f"total_live_requests={total_live_requests}"
+        )
 
     if base_result.error is not None or base_result.status_code == 0:
         return _static_report(
             cluster,
             atoms,
-            notes=(f"baseline replay failed: {base_result.error}",),
+            notes=(
+                f"baseline replay failed: {base_result.error}",
+                _request_note(),
+            ),
             replay_verified=False,
+            probe_count=total_live_requests,
+            tls=tls,
         )
 
     sig_headers, sig_query, sig_body = _signature_candidates(cluster)
+    has_sig_candidates = bool(sig_headers or sig_query or sig_body)
 
     def _make_signature(
         reason: str,
@@ -482,38 +548,59 @@ def ablate_cluster(
     error_text = _result_text(base_result)
     captured_success = captured_status is not None and 200 <= captured_status < 300
     replay_failed = not (200 <= base_result.status_code < 300)
-    if captured_success and replay_failed and (
-        base_result.status_code in (401, 403) or _has_signature_term(error_text)
-    ):
-        signature = _make_signature(
-            _signature_reason(error_text) if _has_signature_term(error_text) else "REPLAY_REJECTED",
-            baseline_status=captured_status,
-            replay_status=base_result.status_code,
-            snippet=error_text.strip()[:200] or None,
+    if replay_failed:
+        if base_result.status_code in (401, 403) and not has_sig_candidates:
+            auth_diag = SignatureDiagnosis(
+                is_dynamic_signature=False,
+                reason="AUTH_REJECTED",
+                baseline_status=captured_status,
+                replay_status=base_result.status_code,
+                error_snippet=error_text.strip()[:200] or None,
+                candidate_headers=sig_headers,
+                candidate_query_params=sig_query,
+                candidate_body_fields=sig_body,
+            )
+            report = _static_report(
+                cluster,
+                atoms,
+                auth_diag,
+                notes=(
+                    "Baseline replay rejected with 401/403 "
+                    "(likely expired credential, not dynamic signature)",
+                    _request_note(),
+                ),
+                replay_verified=False,
+                probe_count=total_live_requests,
+                tls=tls,
+            )
+            return report
+        signature_failure = (
+            (captured_success and 400 <= base_result.status_code < 500 and has_sig_candidates)
+            or _has_strong_signature_term(error_text)
         )
-        report = _static_report(
-            cluster,
-            atoms,
-            signature,
-            notes=(
-                "dynamic signature / anti-replay detected on full baseline replay; "
-                "0 ablation probes issued",
-            ),
-        )
-        return AblationReport(
-            ran_live=report.ran_live,
-            total_candidates=report.total_candidates,
-            kept_atoms=report.kept_atoms,
-            dropped_atoms=report.dropped_atoms,
-            probe_count=0,
-            volatile_response_paths=(),
-            signature=report.signature,
-            tls=tls,
-            replay_verified=False,
-            notes=report.notes,
-        )
+        if signature_failure:
+            signature = _make_signature(
+                _signature_reason(error_text)
+                if _has_signature_term(error_text)
+                else "REPLAY_REJECTED",
+                baseline_status=captured_status,
+                replay_status=base_result.status_code,
+                snippet=error_text.strip()[:200] or None,
+            )
+            return _static_report(
+                cluster,
+                atoms,
+                signature,
+                notes=(
+                    "dynamic signature / anti-replay detected on full baseline replay; "
+                    f"{_request_note()}",
+                ),
+                replay_verified=False,
+                probe_count=total_live_requests,
+                tls=tls,
+            )
 
-    if sig_headers and 200 <= base_result.status_code < 300:
+    if has_sig_candidates and 200 <= base_result.status_code < 300:
         query_override, body_override = _mutation_probe_target(rep)
         if query_override is not None or body_override is not None:
             mutated_built = _build_request(
@@ -529,36 +616,32 @@ def ablate_cluster(
                 verify_ssl=verify_ssl,
                 timeout=timeout,
             )
+            total_live_requests += 1
             mutated_text = _result_text(mutated_result)
-            if mutated_result.status_code in (401, 403) and _has_signature_term(
-                mutated_text
+            if (
+                mutated_result.error is None
+                and 400 <= mutated_result.status_code < 500
+                and (has_sig_candidates or _has_signature_term(mutated_text))
             ):
                 signature = _make_signature(
-                    _signature_reason(mutated_text),
+                    _signature_reason(mutated_text)
+                    if _has_signature_term(mutated_text)
+                    else "DYNAMIC_SIGNATURE_REQUIRED",
                     baseline_status=captured_status,
                     replay_status=mutated_result.status_code,
                     snippet=mutated_text.strip()[:200] or None,
                 )
-                report = _static_report(
+                return _static_report(
                     cluster,
                     atoms,
                     signature,
                     notes=(
                         "body/query mutation triggered signature rejection; "
-                        "0 ablation probes issued",
+                        f"{_request_note()}",
                     ),
-                )
-                return AblationReport(
-                    ran_live=report.ran_live,
-                    total_candidates=report.total_candidates,
-                    kept_atoms=report.kept_atoms,
-                    dropped_atoms=report.dropped_atoms,
-                    probe_count=0,
-                    volatile_response_paths=(),
-                    signature=report.signature,
-                    tls=tls,
                     replay_verified=False,
-                    notes=report.notes,
+                    probe_count=total_live_requests,
+                    tls=tls,
                 )
 
     base_body = _decode_result(base_result)
@@ -569,45 +652,56 @@ def ablate_cluster(
             notes=(
                 f"baseline status {base_result.status_code} is not successful; "
                 "skipping empirical ablation",
+                _request_note(),
             ),
             replay_verified=False,
+            probe_count=total_live_requests,
+            tls=tls,
         )
 
-    if rep.response is not None:
-        volatile_paths = discover_volatile_paths(rep.response.body, base_body)
-        replay_verified = (
-            base_result.status_code == rep.response.status_code
-            and responses_equivalent(
-                rep.response.status_code,
-                rep.response.body,
-                base_result.status_code,
-                base_body,
-                volatile_paths,
-            )
+    second_built = _build_request(rep, full_atoms, base_url_override=base_url_override)
+    second_result = _send_built(
+        second_built,
+        engine=engine,
+        verify_ssl=verify_ssl,
+        timeout=timeout,
+    )
+    total_live_requests += 1
+    second_body = _decode_result(second_result)
+    second_ok = (
+        second_result.error is None
+        and second_result.status_code == base_result.status_code
+    )
+    volatile_paths = (
+        discover_volatile_paths(base_body, second_body) if second_ok else ()
+    )
+    replay_verified = (
+        rep.response is not None
+        and second_ok
+        and base_result.status_code == rep.response.status_code
+        and responses_equivalent(
+            rep.response.status_code,
+            rep.response.body,
+            base_result.status_code,
+            base_body,
+            volatile_paths,
         )
-    else:
-        second_built = _build_request(
-            rep, full_atoms, base_url_override=base_url_override
-        )
-        second_result = _send_built(
-            second_built,
-            engine=engine,
-            verify_ssl=verify_ssl,
-            timeout=timeout,
-        )
-        second_body = _decode_result(second_result)
-        volatile_paths = discover_volatile_paths(base_body, second_body)
-        replay_verified = second_result.status_code == base_result.status_code and (
-            responses_equivalent(
-                base_result.status_code,
-                base_body,
-                second_result.status_code,
-                second_body,
-                volatile_paths,
-            )
+    )
+    if not replay_verified:
+        return _static_report(
+            cluster,
+            atoms,
+            notes=(
+                "captured baseline not reproduced by live replay; "
+                "skipping ablation to avoid false drops",
+                _request_note(),
+            ),
+            replay_verified=False,
+            probe_count=total_live_requests,
+            volatile_response_paths=volatile_paths,
+            tls=tls,
         )
 
-    probe_count = 0
     notes: list[str] = []
 
     def _send_and_decode(
@@ -617,8 +711,9 @@ def ablate_cluster(
         query_override: list[tuple[str, str]] | None = None,
         body_override: bytes | None = None,
     ) -> tuple[ReplayResult, BodyPayload]:
-        nonlocal probe_count
-        probe_count += 1
+        nonlocal total_live_requests, ablation_probes
+        total_live_requests += 1
+        ablation_probes += 1
         built = _build_request(
             flow,
             subset,
@@ -715,6 +810,20 @@ def ablate_cluster(
     for flow in cluster.flows:
         query_keys.extend(_query_atom_names(flow))
     query_keys = _unique_in_order(query_keys)
+    query_key_set = set(query_keys)
+
+    active_set = set(active_rep)
+    untested_atoms = [
+        atom
+        for atom in atoms
+        if atom not in active_set and atom not in query_key_set
+    ]
+    if untested_atoms:
+        required_set.update(untested_atoms)
+        notes.append(
+            f"preserved {len(untested_atoms)} header/cookie atoms not present on "
+            "representative sample (never ablated)"
+        )
 
     sample_cache: dict[str, tuple[int, BodyPayload]] = {
         rep.flow_id: (base_result.status_code, base_body)
@@ -748,12 +857,16 @@ def ablate_cluster(
                 drop_result, drop_body = _send_and_decode(
                     flow, key_set, query_override=dropped_query
                 )
-                if drop_result.error is not None or drop_result.status_code != sample_status or not responses_equivalent(
-                    sample_status,
-                    sample_body,
-                    drop_result.status_code,
-                    drop_body,
-                    volatile_paths,
+                if (
+                    drop_result.error is not None
+                    or drop_result.status_code != sample_status
+                    or not responses_equivalent(
+                        sample_status,
+                        sample_body,
+                        drop_result.status_code,
+                        drop_body,
+                        volatile_paths,
+                    )
                 ):
                     functional = True
                     break
@@ -766,19 +879,25 @@ def ablate_cluster(
                 mut_result, mut_body = _send_and_decode(
                     flow, key_set, query_override=mutated_query
                 )
-                if mut_result.error is not None or mut_result.status_code != sample_status or not responses_equivalent(
-                    sample_status,
-                    sample_body,
-                    mut_result.status_code,
-                    mut_body,
-                    volatile_paths,
+                if (
+                    mut_result.error is not None
+                    or mut_result.status_code != sample_status
+                    or not responses_equivalent(
+                        sample_status,
+                        sample_body,
+                        mut_result.status_code,
+                        mut_body,
+                        volatile_paths,
+                    )
                 ):
                     functional = True
                     break
             if functional:
                 functional_query.append(key)
 
-        dropped_query_keys = [key for key in query_keys if key not in functional_query]
+        dropped_query_keys = [
+            key for key in query_keys if key not in functional_query
+        ]
         notes.append(
             "multi-sample query preservation kept "
             f"{len(functional_query)} functional query keys and dropped "
@@ -788,12 +907,13 @@ def ablate_cluster(
 
     kept_final = tuple(atom for atom in atoms if atom in required_set)
     dropped_final = tuple(atom for atom in atoms if atom not in required_set)
+    notes.append(_request_note())
     return AblationReport(
         ran_live=True,
         total_candidates=len(atoms),
         kept_atoms=kept_final,
         dropped_atoms=dropped_final,
-        probe_count=probe_count,
+        probe_count=total_live_requests,
         volatile_response_paths=volatile_paths,
         signature=SignatureDiagnosis(),
         tls=tls,

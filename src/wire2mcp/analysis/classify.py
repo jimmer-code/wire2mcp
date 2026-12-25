@@ -43,10 +43,73 @@ _NON_SECRET_HEADER_NAMES = {
     "cache-control",
     "connection",
 }
-_TOKEN_PREFIXES = ("tok_", "bearer ", "rpc_sec_", "w2m_")
+_TOKEN_PREFIXES = (
+    "tok_",
+    "bearer ",
+    "basic ",
+    "rpc_sec_",
+    "w2m_",
+    "sk_live_",
+    "sk_test_",
+    "sk_",
+    "pk_",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "github_pat_",
+    "xoxb-",
+    "xoxp-",
+    "akia",
+    "eyj",
+    "glpat-",
+    "npm_",
+)
 _ENV_ZONE_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+){1,4}$")
 _TOKEN_CHARS_RE = re.compile(r"^[A-Za-z0-9._~+=\-]+$")
 _SIGNATURE_TERMS = ("signature", "timestamp", "nonce", "hmac")
+_SENSITIVE_NAME_TOKENS = {
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "passphrase",
+    "apikey",
+    "auth",
+    "authorization",
+    "session",
+    "sessionid",
+    "credential",
+    "credentials",
+    "jwt",
+    "bearer",
+    "cookie",
+    "sess",
+    "sid",
+}
+_SENSITIVE_KEY_NAMES = {
+    "x-app-key",
+    "x-api-key",
+    "api-key",
+    "api_key",
+    "apikey",
+}
+_NON_SECRET_KEY_QUALIFIERS = {
+    "client",
+    "idempotency",
+    "public",
+    "cache",
+    "partition",
+    "sort",
+    "map",
+    "primary",
+    "foreign",
+    "dedup",
+    "dedupe",
+    "routing",
+    "group",
+    "id",
+}
 
 
 def _unique_values(values: list[Any], limit: int = 5) -> tuple[Any, ...]:
@@ -69,6 +132,47 @@ def _shannon_entropy(value: str) -> float:
     )
 
 
+def _name_tokens(name: str) -> list[str]:
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
+    return [token for token in re.split(r"[^a-z0-9]+", spaced.lower()) if token]
+
+
+def _is_key_like_name(name: str) -> bool:
+    tokens = _name_tokens(name)
+    if not tokens or tokens[-1] != "key":
+        return False
+    return not (set(tokens) & _NON_SECRET_KEY_QUALIFIERS)
+
+
+def _is_sensitive_name(name: str) -> bool:
+    lower = name.lower()
+    tokens = _name_tokens(name)
+    if not tokens:
+        return False
+    if lower in _SENSITIVE_KEY_NAMES:
+        return True
+    if lower in {"sessionid", "apikey", "passwd", "passphrase"}:
+        return True
+    if any(token in _SENSITIVE_NAME_TOKENS for token in tokens):
+        return True
+    return lower.endswith(("-api-key", "_api_key", "-apikey"))
+
+
+def _looks_like_key_value(value: str) -> bool:
+    stripped = value.strip()
+    if len(stripped) < 6:
+        return False
+    if not _TOKEN_CHARS_RE.fullmatch(stripped):
+        return False
+    if _ENV_ZONE_RE.fullmatch(stripped.lower()):
+        return False
+    if not any(char.isalpha() for char in stripped):
+        return False
+    if not any(char.isdigit() for char in stripped):
+        return False
+    return _shannon_entropy(stripped) >= 2.5
+
+
 def _looks_like_credential_value(value: str) -> bool:
     stripped = value.strip()
     if not stripped:
@@ -85,27 +189,28 @@ def _looks_like_credential_value(value: str) -> bool:
     return _shannon_entropy(stripped) >= 3.3
 
 
+def _is_credential_param(name: str, values: list[Any]) -> bool:
+    if _is_sensitive_name(name):
+        return True
+    string_values = [value for value in values if isinstance(value, str)]
+    if any(_looks_like_credential_value(value) for value in string_values):
+        return True
+    if _is_key_like_name(name):
+        return any(_looks_like_key_value(value) for value in string_values)
+    return False
+
+
 def _is_credential_header(name: str, values: list[str]) -> bool:
     lower = name.lower()
-    if lower in _CREDENTIAL_HEADER_NAMES:
-        return True
-    if lower.startswith("x-auth-") or lower.endswith("-token"):
-        return True
-    if "api-key" in lower or "apikey" in lower or "secret" in lower:
-        return True
     if lower in _NON_SECRET_HEADER_NAMES:
         return False
-    return any(_looks_like_credential_value(value) for value in values)
+    if lower in _CREDENTIAL_HEADER_NAMES:
+        return True
+    return _is_credential_param(lower, values)
 
 
 def _is_credential_cookie(name: str, values: list[str]) -> bool:
-    lower = name.lower()
-    tokens = set(re.split(r"[^a-z0-9]+", lower))
-    if tokens & {"sess", "session", "token", "auth", "jwt", "sid"}:
-        return True
-    if lower.endswith(("_sess", "-sess", "_token", "-token", "_auth", "-auth", "_jwt", "-jwt", "_sid", "-sid")):
-        return True
-    return any(_looks_like_credential_value(value) for value in values)
+    return _is_credential_param(name, values)
 
 
 def _is_signature_name(name: str) -> bool:
@@ -177,13 +282,17 @@ def _path_params(cluster: EndpointCluster) -> list[ParamSpec]:
     params: list[ParamSpec] = []
     for name in cluster.path_param_names:
         values = values_by_name.get(name, [])
+        kind: ParamKind = (
+            "credential" if _is_credential_param(name, values) else "variable"
+        )
         params.append(
             ParamSpec(
                 name=name,
                 location="path",
-                kind="variable",
+                kind=kind,
                 required=True,
                 schema=infer_schema_from_values(values),
+                env_var=_env_var_name(name) if kind == "credential" else None,
                 example_values=_unique_values(values),
             )
         )
@@ -206,6 +315,8 @@ def _query_params(
         kind: ParamKind = "variable"
         if ablation.signature.is_dynamic_signature and key in signature_query:
             kind = "dynamic_signature"
+        elif _is_credential_param(key, values):
+            kind = "credential"
         params.append(
             ParamSpec(
                 name=key,
@@ -213,6 +324,7 @@ def _query_params(
                 kind=kind,
                 required=present_all,
                 schema=infer_schema_from_values(values),
+                env_var=_env_var_name(key) if kind == "credential" else None,
                 example_values=_unique_values(values),
                 note=(
                     f"dynamic signature input ({ablation.signature.reason})"
@@ -335,6 +447,8 @@ def _json_body_params(
         kind: ParamKind = "variable"
         if ablation.signature.is_dynamic_signature and key in signature_fields:
             kind = "dynamic_signature"
+        elif _is_credential_param(key, values):
+            kind = "credential"
         params.append(
             ParamSpec(
                 name=key,
@@ -342,6 +456,7 @@ def _json_body_params(
                 kind=kind,
                 required=present_all,
                 schema=infer_schema_from_values(values),
+                env_var=_env_var_name(key) if kind == "credential" else None,
                 example_values=_unique_values(values),
                 note=(
                     f"dynamic signature input ({ablation.signature.reason})"
@@ -369,6 +484,8 @@ def _form_body_params(
         kind: ParamKind = "variable"
         if ablation.signature.is_dynamic_signature and key in signature_fields:
             kind = "dynamic_signature"
+        elif _is_credential_param(key, values):
+            kind = "credential"
         params.append(
             ParamSpec(
                 name=key,
@@ -376,13 +493,21 @@ def _form_body_params(
                 kind=kind,
                 required=present_all,
                 schema=infer_schema_from_values(values),
+                env_var=_env_var_name(key) if kind == "credential" else None,
                 example_values=_unique_values(values),
+                note=(
+                    f"dynamic signature input ({ablation.signature.reason})"
+                    if kind == "dynamic_signature"
+                    else None
+                ),
             )
         )
     return params
 
 
-def _graphql_body_params(cluster: EndpointCluster) -> list[ParamSpec]:
+def _graphql_body_params(
+    cluster: EndpointCluster, ablation: AblationReport
+) -> list[ParamSpec]:
     flows = [
         flow for flow in cluster.flows if flow.request.body.graphql is not None
     ]
@@ -396,6 +521,7 @@ def _graphql_body_params(cluster: EndpointCluster) -> list[ParamSpec]:
             for key in flow.request.body.graphql.variables
         ]
     )
+    signature_fields = set(ablation.signature.candidate_body_fields)
     params: list[ParamSpec] = []
     for key in keys:
         values = [
@@ -409,14 +535,26 @@ def _graphql_body_params(cluster: EndpointCluster) -> list[ParamSpec]:
             and key in flow.request.body.graphql.variables
             for flow in flows
         )
+        full_name = f"variables.{key}"
+        kind: ParamKind = "variable"
+        if ablation.signature.is_dynamic_signature and full_name in signature_fields:
+            kind = "dynamic_signature"
+        elif _is_credential_param(key, values):
+            kind = "credential"
         params.append(
             ParamSpec(
-                name=f"variables.{key}",
+                name=full_name,
                 location="body",
-                kind="variable",
+                kind=kind,
                 required=present_all,
                 schema=infer_schema_from_values(values),
+                env_var=_env_var_name(full_name) if kind == "credential" else None,
                 example_values=_unique_values(values),
+                note=(
+                    f"dynamic signature input ({ablation.signature.reason})"
+                    if kind == "dynamic_signature"
+                    else None
+                ),
             )
         )
     return params
@@ -502,13 +640,18 @@ def _protobuf_body_params(
             ambiguity_notes=notes,
         )
         present_all = all(field is not None for field in occurrences)
+        name = f"field_{number}"
+        kind: ParamKind = (
+            "credential" if _is_credential_param(name, values) else "variable"
+        )
         params.append(
             ParamSpec(
-                name=f"field_{number}",
+                name=name,
                 location="body",
-                kind="variable",
+                kind=kind,
                 required=present_all,
                 schema=schema,
+                env_var=_env_var_name(name) if kind == "credential" else None,
                 example_values=_unique_values(values),
                 note=f"protobuf wire field {number}",
             )
@@ -529,7 +672,7 @@ def classify_cluster_params(
 
     protocol = cluster.protocol
     if protocol == "graphql":
-        params.extend(_graphql_body_params(cluster))
+        params.extend(_graphql_body_params(cluster, ablation))
     elif protocol == "form":
         params.extend(_form_body_params(cluster, ablation))
     elif protocol in ("protobuf", "grpc", "grpc-web", "grpc-web-text"):

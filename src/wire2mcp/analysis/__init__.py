@@ -208,6 +208,7 @@ def analyze_flows(
     flows: Sequence[CanonicalFlow],
     *,
     live_ablate: bool = True,
+    allow_mutations: bool = False,
     base_url_override: str | None = None,
     verify_ssl: bool = True,
     response_projection: Sequence[str] = (),
@@ -223,6 +224,7 @@ def analyze_flows(
         ablation = ablate_cluster(
             cluster,
             live=live_ablate,
+            allow_mutations=allow_mutations,
             base_url_override=base_url_override,
             verify_ssl=verify_ssl,
         )

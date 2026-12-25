@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import gzip
 import struct
+import zlib
 from collections.abc import Sequence
 
 from wire2mcp.codecs.protobuf import decode_protobuf, encode_protobuf
@@ -17,11 +19,29 @@ def _decode_base64_text(raw: bytes) -> bytes:
     compact = b"".join(raw.split())
     if not compact:
         return b""
-    padding = (-len(compact)) % 4
+    segments: list[bytes] = []
+    start = 0
+    index = 0
+    while index < len(compact):
+        if compact[index : index + 1] != b"=":
+            index += 1
+            continue
+        end = index
+        while end < len(compact) and compact[end : end + 1] == b"=":
+            end += 1
+        segments.append(compact[start:end])
+        start = end
+        index = end
+    if start < len(compact):
+        segments.append(compact[start:])
+    out = bytearray()
     try:
-        return base64.b64decode(compact + b"=" * padding, validate=False)
-    except ValueError:
+        for segment in segments:
+            padding = (-len(segment)) % 4
+            out.extend(base64.b64decode(segment + b"=" * padding, validate=False))
+    except (ValueError, binascii.Error):
         return raw
+    return bytes(out)
 
 
 def _parse_trailers(payload: bytes) -> dict[str, str]:
@@ -37,12 +57,17 @@ def _parse_trailers(payload: bytes) -> dict[str, str]:
     return trailers
 
 
-def decode_grpc_body(raw: bytes, content_type: str) -> tuple[GrpcFrame, ...]:
+def decode_grpc_body(
+    raw: bytes,
+    content_type: str,
+    grpc_encoding: str | None = None,
+) -> tuple[GrpcFrame, ...]:
     """Decode gRPC / gRPC-Web / gRPC-Web-Text 5-byte length-prefixed frames."""
 
     if not raw:
         return ()
     data = _decode_base64_text(raw) if _is_text_content_type(content_type) else raw
+    encoding = (grpc_encoding or "").strip().lower()
     frames: list[GrpcFrame] = []
     pos = 0
     while pos < len(data):
@@ -73,12 +98,22 @@ def decode_grpc_body(raw: bytes, content_type: str) -> tuple[GrpcFrame, ...]:
             continue
 
         decoded_payload = frame_payload
+        decompression_failed = False
         if compressed and frame_payload:
-            decoded_payload = gzip.decompress(frame_payload)
-        try:
-            protobuf_fields: tuple[WireField, ...] = decode_protobuf(decoded_payload)
-        except ValueError:
-            protobuf_fields = ()
+            if encoding in ("", "gzip", "x-gzip"):
+                try:
+                    decoded_payload = gzip.decompress(frame_payload)
+                except (OSError, EOFError, zlib.error):
+                    decoded_payload = frame_payload
+                    decompression_failed = True
+            else:
+                decompression_failed = True
+        protobuf_fields: tuple[WireField, ...] = ()
+        if not decompression_failed:
+            try:
+                protobuf_fields = decode_protobuf(decoded_payload)
+            except ValueError:
+                protobuf_fields = ()
         frames.append(
             GrpcFrame(
                 flags=flags,

@@ -92,7 +92,12 @@ def _decode_protobuf_safe(raw: bytes) -> tuple[Any, ...]:
         return ()
 
 
-def decode_body(raw: bytes, content_type: str, is_request: bool = True) -> BodyPayload:
+def decode_body(
+    raw: bytes,
+    content_type: str,
+    is_request: bool = True,
+    grpc_encoding: str | None = None,
+) -> BodyPayload:
     """Decode an HTTP body according to its content type while keeping raw bytes intact."""
 
     _ = is_request
@@ -113,19 +118,19 @@ def decode_body(raw: bytes, content_type: str, is_request: bool = True) -> BodyP
     if "grpc-web-text" in mime:
         protocol = "grpc-web-text"
         try:
-            grpc_frames = decode_grpc_body(raw, content_type)
+            grpc_frames = decode_grpc_body(raw, content_type, grpc_encoding)
         except ValueError:
             grpc_frames = ()
     elif "grpc-web" in mime:
         protocol = "grpc-web"
         try:
-            grpc_frames = decode_grpc_body(raw, content_type)
+            grpc_frames = decode_grpc_body(raw, content_type, grpc_encoding)
         except ValueError:
             grpc_frames = ()
     elif mime == "application/grpc" or mime.startswith("application/grpc+"):
         protocol = "grpc"
         try:
-            grpc_frames = decode_grpc_body(raw, content_type)
+            grpc_frames = decode_grpc_body(raw, content_type, grpc_encoding)
         except ValueError:
             grpc_frames = ()
     elif "protobuf" in mime:

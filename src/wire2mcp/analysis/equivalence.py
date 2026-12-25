@@ -1,12 +1,51 @@
 from __future__ import annotations
 
-import re
 from collections.abc import Sequence
 from typing import Any
 
 from wire2mcp.ir import BodyPayload, WireField
 
-_PB_PREFIX_RE = re.compile(r"^pb\.(\d+)$")
+_VOLATILE_LEAF_NAMES = {
+    "trace_id",
+    "span_id",
+    "request_id",
+    "correlation_id",
+    "nonce",
+    "request_nonce",
+    "server_time",
+    "server_time_ms",
+    "timestamp",
+    "timestamp_ms",
+    "current_time",
+    "time",
+    "now",
+    "date",
+    "generated_at",
+    "created_at",
+    "updated_at",
+    "expires_at",
+}
+
+
+def _is_volatile_name(key: str) -> bool:
+    lower = key.lower()
+    return (
+        lower in _VOLATILE_LEAF_NAMES
+        or lower.endswith(("_nonce", "_timestamp", "_time", "_time_ms"))
+    )
+
+
+def _collect_named_volatile_json(value: Any, path: str, out: set[str]) -> None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            child_path = _path_join(path, str(key))
+            if _is_volatile_name(str(key)):
+                out.add(child_path)
+            _collect_named_volatile_json(item, child_path, out)
+    elif isinstance(value, list):
+        child_path = f"{path}[]" if path else "[]"
+        for item in value:
+            _collect_named_volatile_json(item, child_path, out)
 
 
 def _path_join(prefix: str, key: str) -> str:
@@ -50,20 +89,38 @@ def _field_blob(field: WireField) -> tuple[int, int, int | bytes]:
     return (field.field_number, field.wire_type, int(raw))
 
 
-def _diff_pb_fields(
-    baseline: Sequence[WireField], replay: Sequence[WireField], out: set[str]
-) -> None:
-    def grouped(fields: Sequence[WireField]) -> dict[int, list[tuple[int, int, int | bytes]]]:
-        result: dict[int, list[tuple[int, int, int | bytes]]] = {}
-        for field in fields:
-            result.setdefault(field.field_number, []).append(_field_blob(field))
-        return result
+def _group_pb_fields(fields: Sequence[WireField]) -> dict[int, list[WireField]]:
+    result: dict[int, list[WireField]] = {}
+    for field in fields:
+        result.setdefault(field.field_number, []).append(field)
+    return result
 
-    left = grouped(baseline)
-    right = grouped(replay)
+
+def _diff_pb_fields(
+    baseline: Sequence[WireField],
+    replay: Sequence[WireField],
+    out: set[str],
+    prefix: str = "pb",
+) -> None:
+    left = _group_pb_fields(baseline)
+    right = _group_pb_fields(replay)
     for number in set(left) & set(right):
-        if left[number] != right[number]:
-            out.add(f"pb.{number}")
+        path = f"{prefix}.{number}"
+        left_fields = left[number]
+        right_fields = right[number]
+        if len(left_fields) != len(right_fields):
+            out.add(path)
+            continue
+        for left_field, right_field in zip(left_fields, right_fields, strict=True):
+            if (
+                left_field.wire_type == 2
+                and right_field.wire_type == 2
+                and left_field.children is not None
+                and right_field.children is not None
+            ):
+                _diff_pb_fields(left_field.children, right_field.children, out, path)
+            elif _field_blob(left_field) != _field_blob(right_field):
+                out.add(path)
 
 
 def discover_volatile_paths(
@@ -80,6 +137,7 @@ def discover_volatile_paths(
             right_event = replay.sse_events[index]
             if left_event.parsed_json is not None and right_event.parsed_json is not None:
                 _diff_json(left_event.parsed_json, right_event.parsed_json, "events[]", paths)
+                _collect_named_volatile_json(left_event.parsed_json, "events[]", paths)
         return tuple(sorted(paths))
 
     if baseline.grpc_frames or replay.grpc_frames:
@@ -99,6 +157,8 @@ def discover_volatile_paths(
 
     if baseline.json_value is not None and replay.json_value is not None:
         _diff_json(baseline.json_value, replay.json_value, "", paths)
+        _collect_named_volatile_json(baseline.json_value, "", paths)
+        _collect_named_volatile_json(replay.json_value, "", paths)
     return tuple(sorted(paths))
 
 
@@ -135,29 +195,45 @@ def _json_equivalent(
     return _scalar_equal(left, right)
 
 
-def _volatile_pb_numbers(volatile: set[str]) -> set[int]:
-    numbers: set[int] = set()
-    for path in volatile:
-        match = _PB_PREFIX_RE.match(path)
-        if match:
-            numbers.add(int(match.group(1)))
-    return numbers
-
-
 def _pb_fields_equivalent(
     baseline: Sequence[WireField],
     replay: Sequence[WireField],
-    volatile_numbers: set[int],
+    volatile: set[str],
+    prefix: str = "pb",
 ) -> bool:
-    def grouped(fields: Sequence[WireField]) -> dict[int, list[tuple[int, int, int | bytes]]]:
-        result: dict[int, list[tuple[int, int, int | bytes]]] = {}
-        for field in fields:
-            if field.field_number in volatile_numbers:
-                continue
-            result.setdefault(field.field_number, []).append(_field_blob(field))
-        return result
-
-    return grouped(baseline) == grouped(replay)
+    left = _group_pb_fields(baseline)
+    right = _group_pb_fields(replay)
+    if set(left) != set(right):
+        for number in set(left) | set(right):
+            if f"{prefix}.{number}" not in volatile and (
+                len(left.get(number, [])) != len(right.get(number, []))
+            ):
+                return False
+    for number in set(left) & set(right):
+        path = f"{prefix}.{number}"
+        if path in volatile:
+            continue
+        left_fields = left[number]
+        right_fields = right[number]
+        if len(left_fields) != len(right_fields):
+            return False
+        for left_field, right_field in zip(left_fields, right_fields, strict=True):
+            if (
+                left_field.wire_type == 2
+                and right_field.wire_type == 2
+                and left_field.children is not None
+                and right_field.children is not None
+            ):
+                if not _pb_fields_equivalent(
+                    left_field.children,
+                    right_field.children,
+                    volatile,
+                    path,
+                ):
+                    return False
+            elif _field_blob(left_field) != _field_blob(right_field):
+                return False
+    return True
 
 
 def _sse_equivalent(
@@ -198,13 +274,12 @@ def _grpc_equivalent(
     right_data = [frame for frame in replay.grpc_frames if not frame.is_trailer]
     if len(left_data) != len(right_data):
         return False
-    volatile_numbers = _volatile_pb_numbers(volatile)
     for left_frame, right_frame in zip(left_data, right_data, strict=True):
         if left_frame.protobuf_fields or right_frame.protobuf_fields:
             if not _pb_fields_equivalent(
                 left_frame.protobuf_fields,
                 right_frame.protobuf_fields,
-                volatile_numbers,
+                volatile,
             ):
                 return False
         elif left_frame.payload != right_frame.payload:
@@ -250,7 +325,7 @@ def responses_equivalent(
         return _pb_fields_equivalent(
             baseline_body.protobuf_fields,
             replay_body.protobuf_fields,
-            _volatile_pb_numbers(volatile),
+            volatile,
         )
 
     if (

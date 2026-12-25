@@ -5,6 +5,7 @@ import gzip
 import importlib.util
 import json
 import shlex
+import struct
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -454,3 +455,66 @@ def test_start_capture_subprocess_builds_command(tmp_path: Path) -> None:
     assert "--ssl-insecure" in args
     assert "-p" in args
     assert args[args.index("-p") + 1] == "18888"
+
+
+def test_grpc_non_gzip_compressed_frame_is_preserved() -> None:
+    corrupt_payload = b"\xde\xad\xbe\xefnot-a-gzip-frame"
+    corrupt_frame = struct.pack("!BI", 0x01, len(corrupt_payload)) + corrupt_payload
+    frames = decode_grpc_body(corrupt_frame, "application/grpc")
+    assert len(frames) == 1
+    assert frames[0].compressed is True
+    assert frames[0].payload == corrupt_payload
+    assert frames[0].protobuf_fields == ()
+
+    decoded_body = decode_body(corrupt_frame, "application/grpc")
+    assert decoded_body.protocol == "grpc"
+    assert len(decoded_body.grpc_frames) == 1
+    assert decoded_body.grpc_frames[0].payload == corrupt_payload
+
+    pb_bytes = make_pb_request("payments-api", "ap-east-2", 2)
+    compressed = gzip.compress(pb_bytes)
+    compressed_frame = struct.pack("!BI", 0x01, len(compressed)) + compressed
+    unsupported = decode_grpc_body(
+        compressed_frame,
+        "application/grpc",
+        grpc_encoding="deflate",
+    )
+    assert len(unsupported) == 1
+    assert unsupported[0].compressed is True
+    assert unsupported[0].payload == compressed
+    assert unsupported[0].protobuf_fields == ()
+
+    supported = decode_grpc_body(compressed_frame, "application/grpc", grpc_encoding="gzip")
+    assert len(supported) == 1
+    assert supported[0].compressed is True
+    assert supported[0].payload == pb_bytes
+    assert encode_protobuf(supported[0].protobuf_fields) == pb_bytes
+
+
+def test_grpc_web_text_segmented_base64_preserves_trailers() -> None:
+    data_payload = b"\x08\x07"
+    data_frame = struct.pack("!BI", 0x00, len(data_payload)) + data_payload
+    trailer_payload = b"grpc-status: 7\r\ngrpc-message: PERMISSION_DENIED\r\n"
+    trailer_frame = (
+        struct.pack("!BI", 0x80, len(trailer_payload)) + trailer_payload
+    )
+    data_b64 = base64.b64encode(data_frame)
+    trailer_b64 = base64.b64encode(trailer_frame)
+    assert data_b64.endswith(b"==")
+    segmented = data_b64 + trailer_b64
+    assert b"==" in segmented[:-2]
+
+    frames = decode_grpc_body(segmented, "application/grpc-web-text")
+    assert len(frames) == 2
+    assert frames[0].is_trailer is False
+    assert frames[0].payload == data_payload
+    assert frames[1].is_trailer is True
+    assert frames[1].trailers == {
+        "grpc-status": "7",
+        "grpc-message": "PERMISSION_DENIED",
+    }
+
+    decoded_body = decode_body(segmented, "application/grpc-web-text")
+    assert decoded_body.protocol == "grpc-web-text"
+    assert len(decoded_body.grpc_frames) == 2
+    assert decoded_body.grpc_frames[1].trailers["grpc-status"] == "7"
