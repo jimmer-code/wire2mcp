@@ -8,6 +8,7 @@ from wire2mcp.export._common import (
     build_credential_bindings,
     constant_value,
     credential_env_var,
+    default_value_for_param,
     dynamic_signature_details,
     effective_tool_name,
     graphql_variable_name,
@@ -17,6 +18,10 @@ from wire2mcp.export._common import (
     proto_param_descriptors,
     protocol_body_content_type,
     response_fields_for_spec,
+    safe_sample_request_body,
+    sanitize_graphql_query,
+    sanitize_path_template,
+    spec_secret_literals,
     ts_identifier,
     ts_property_key,
     ts_type_for_schema,
@@ -46,6 +51,9 @@ _TS_HELPER_NAMES = {
     "_encode_varint",
     "_encode_proto_scalar",
     "_encode_proto_fields",
+    "_strip_pb_fields",
+    "_merge_proto_fields",
+    "_to_bigint",
     "_decode_varint",
     "_decode_proto",
     "_decode_grpc_frames",
@@ -217,12 +225,34 @@ def _render_ts_common_helpers(features: dict[str, bool]) -> list[str]:
         "}",
         "",
         "function _base64_to_bytes(value: string): Uint8Array {",
-        "  const binary = atob(value);",
-        "  const out = new Uint8Array(binary.length);",
-        "  for (let index = 0; index < binary.length; index += 1) {",
-        "    out[index] = binary.charCodeAt(index);",
+        '  const cleaned = value.replace(/\\s+/g, "");',
+        "  if (cleaned.length === 0) {",
+        "    return new Uint8Array(0);",
         "  }",
-        "  return out;",
+        "  const parts: string[] = [];",
+        '  let current = "";',
+        "  for (let index = 0; index < cleaned.length; index += 1) {",
+        '    const char = cleaned[index] ?? "";',
+        "    current += char;",
+        '    if (char === "=" && current.length % 4 === 0) {',
+        "      parts.push(current);",
+        '      current = "";',
+        "    }",
+        "  }",
+        "  if (current.length > 0) {",
+        "    parts.push(current);",
+        "  }",
+        "  const chunks: Uint8Array[] = [];",
+        "  for (const rawPart of parts) {",
+        "    const padding = (4 - (rawPart.length % 4)) % 4;",
+        '    const binary = atob(rawPart + "=".repeat(padding));',
+        "    const out = new Uint8Array(binary.length);",
+        "    for (let index = 0; index < binary.length; index += 1) {",
+        "      out[index] = binary.charCodeAt(index);",
+        "    }",
+        "    chunks.push(out);",
+        "  }",
+        "  return _concat_bytes(chunks);",
         "}",
         "",
         "function _concat_bytes(chunks: readonly Uint8Array[]): Uint8Array {",
@@ -337,18 +367,43 @@ def _render_ts_common_helpers(features: dict[str, bool]) -> list[str]:
     if features["proto"]:
         lines.extend(
             [
-                "function _encode_varint(value: number): Uint8Array {",
-                "  let current = value;",
+                "function _to_bigint(value: unknown): bigint {",
+                '  if (typeof value === "bigint") {',
+                "    return value;",
+                "  }",
+                '  if (typeof value === "number") {',
+                "    if (!Number.isFinite(value)) {",
+                '      throw new Error("invalid integer value");',
+                "    }",
+                "    return BigInt(Math.trunc(value));",
+                "  }",
+                '  if (typeof value === "string") {',
+                "    return BigInt(value.trim());",
+                "  }",
+                '  if (typeof value === "boolean") {',
+                "    return value ? 1n : 0n;",
+                "  }",
+                "  return BigInt(Number(value));",
+                "}",
+                "",
+                "function _encode_varint(value: unknown): Uint8Array {",
+                "  let current = BigInt.asUintN(64, _to_bigint(value));",
                 "  const bytes: number[] = [];",
-                "  if (current < 0) {",
-                "    current = 0;",
+                "  while (current > 0x7fn) {",
+                "    bytes.push(Number(current & 0x7fn) | 0x80);",
+                "    current >>= 7n;",
                 "  }",
-                "  while (current >= 128) {",
-                "    bytes.push((current % 128) + 128);",
-                "    current = Math.floor(current / 128);",
-                "  }",
-                "  bytes.push(current);",
+                "  bytes.push(Number(current));",
                 "  return new Uint8Array(bytes);",
+                "}",
+                "",
+                "function _bigint_to_json_value(value: bigint): number | string {",
+                "  const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);",
+                "  const minSafe = BigInt(Number.MIN_SAFE_INTEGER);",
+                "  if (value >= minSafe && value <= maxSafe) {",
+                "    return Number(value);",
+                "  }",
+                "  return value.toString();",
                 "}",
                 "",
                 "function _encode_proto_scalar(",
@@ -370,8 +425,8 @@ def _render_ts_common_helpers(features: dict[str, bool]) -> list[str]:
                 "  }",
                 "  if (wireType === 0) {",
                 "    const header = _encode_varint(fieldNumber << 3);",
-                '    const numeric = kind === "boolean" ? (value ? 1 : 0) : Number(value);',
-                "    return _concat_bytes([header, _encode_varint(numeric)]);",
+                '    const scalar = kind === "boolean" ? (value ? 1n : 0n) : _to_bigint(value);',
+                "    return _concat_bytes([header, _encode_varint(scalar)]);",
                 "  }",
                 "  if (wireType === 1) {",
                 "    const header = _encode_varint((fieldNumber << 3) | 1);",
@@ -380,9 +435,9 @@ def _render_ts_common_helpers(features: dict[str, bool]) -> list[str]:
                 '    if (kind === "number") {',
                 "      view.setFloat64(0, Number(value), true);",
                 "    } else {",
-                "      const numeric = Math.max(0, Number(value));",
-                "      view.setUint32(0, numeric % 4294967296, true);",
-                "      view.setUint32(4, Math.floor(numeric / 4294967296), true);",
+                "      const numeric = BigInt.asUintN(64, _to_bigint(value));",
+                "      view.setUint32(0, Number(numeric & 0xffffffffn), true);",
+                "      view.setUint32(4, Number((numeric >> 32n) & 0xffffffffn), true);",
                 "    }",
                 "    return _concat_bytes([header, fixed]);",
                 "  }",
@@ -393,7 +448,8 @@ def _render_ts_common_helpers(features: dict[str, bool]) -> list[str]:
                 '    if (kind === "number") {',
                 "      view.setFloat32(0, Number(value), true);",
                 "    } else {",
-                "      view.setUint32(0, Number(value) >>> 0, true);",
+                "      const numeric = BigInt.asUintN(32, _to_bigint(value));",
+                "      view.setUint32(0, Number(numeric), true);",
                 "    }",
                 "    return _concat_bytes([header, fixed]);",
                 "  }",
@@ -439,7 +495,7 @@ def _render_ts_common_helpers(features: dict[str, bool]) -> list[str]:
                 '          if (itemKind === "boolean") {',
                 "            packedParts.push(_encode_varint(item ? 1 : 0));",
                 '          } else if (itemKind === "integer") {',
-                "            packedParts.push(_encode_varint(Number(item)));",
+                "            packedParts.push(_encode_varint(item));",
                 "          } else {",
                 "            const fixed = new Uint8Array(8);",
                 "            new DataView(fixed.buffer).setFloat64(0, Number(item), true);",
@@ -462,9 +518,9 @@ def _render_ts_common_helpers(features: dict[str, bool]) -> list[str]:
                 "  return _concat_bytes(chunks);",
                 "}",
                 "",
-                "function _decode_varint(data: Uint8Array, start: number): [number, number] {",
-                "  let result = 0;",
-                "  let multiplier = 1;",
+                "function _decode_varint(data: Uint8Array, start: number): [bigint, number] {",
+                "  let result = 0n;",
+                "  let shift = 0n;",
                 "  let position = start;",
                 "  while (position < data.length) {",
                 "    const byte = data[position];",
@@ -472,16 +528,83 @@ def _render_ts_common_helpers(features: dict[str, bool]) -> list[str]:
                 "      break;",
                 "    }",
                 "    position += 1;",
-                "    result += (byte & 0x7f) * multiplier;",
+                "    result |= BigInt(byte & 0x7f) << shift;",
                 "    if ((byte & 0x80) === 0) {",
                 "      return [result, position];",
                 "    }",
-                "    multiplier *= 128;",
-                "    if (multiplier > 2 ** 63) {",
+                "    shift += 7n;",
+                "    if (shift > 63n) {",
                 '      throw new Error("varint too long");',
                 "    }",
                 "  }",
                 '  throw new Error("truncated varint");',
+                "}",
+                "",
+                "function _strip_pb_fields(raw: Uint8Array, skipNumbers: Set<number>): Uint8Array {",
+                "  if (raw.length === 0 || skipNumbers.size === 0) {",
+                "    return raw;",
+                "  }",
+                "  const kept: Uint8Array[] = [];",
+                "  let position = 0;",
+                "  try {",
+                "    while (position < raw.length) {",
+                "      const start = position;",
+                "      const decodedKey = _decode_varint(raw, position);",
+                "      const key = Number(decodedKey[0]);",
+                "      position = decodedKey[1];",
+                "      const fieldNumber = Math.floor(key / 8);",
+                "      const wireType = key & 7;",
+                "      if (fieldNumber === 0) {",
+                "        return raw;",
+                "      }",
+                "      if (wireType === 0) {",
+                "        position = _decode_varint(raw, position)[1];",
+                "      } else if (wireType === 1) {",
+                "        position += 8;",
+                "      } else if (wireType === 2) {",
+                "        const decodedLength = _decode_varint(raw, position);",
+                "        position = decodedLength[1] + Number(decodedLength[0]);",
+                "      } else if (wireType === 5) {",
+                "        position += 4;",
+                "      } else {",
+                "        return raw;",
+                "      }",
+                "      if (position > raw.length) {",
+                "        return raw;",
+                "      }",
+                "      if (!skipNumbers.has(fieldNumber)) {",
+                "        kept.push(raw.slice(start, position));",
+                "      }",
+                "    }",
+                "    return _concat_bytes(kept);",
+                "  } catch {",
+                "    return raw;",
+                "  }",
+                "}",
+                "",
+                "function _merge_proto_fields(",
+                "  base: Uint8Array,",
+                "  values: Record<string, unknown>,",
+                "  fields: Record<string, unknown>,",
+                "): Uint8Array {",
+                "  if (base.length === 0) {",
+                "    return _encode_proto_fields(values, fields);",
+                "  }",
+                "  const skip = new Set<number>();",
+                "  for (const [name, value] of Object.entries(values)) {",
+                "    if (value === null || value === undefined) {",
+                "      continue;",
+                "    }",
+                "    const spec = fields[name];",
+                "    if (!_isRecord(spec)) {",
+                "      continue;",
+                "    }",
+                '    const fieldNumber = Number(spec["field"] ?? 0);',
+                "    if (Number.isInteger(fieldNumber) && fieldNumber > 0) {",
+                "      skip.add(fieldNumber);",
+                "    }",
+                "  }",
+                "  return _concat_bytes([_strip_pb_fields(base, skip), _encode_proto_fields(values, fields)]);",
                 "}",
                 "",
                 "function _decode_proto(data: Uint8Array): Array<Record<string, unknown>> {",
@@ -490,7 +613,7 @@ def _render_ts_common_helpers(features: dict[str, bool]) -> list[str]:
                 "  try {",
                 "    while (position < data.length) {",
                 "      const decodedKey = _decode_varint(data, position);",
-                "      const key = decodedKey[0];",
+                "      const key = Number(decodedKey[0]);",
                 "      position = decodedKey[1];",
                 "      const fieldNumber = Math.floor(key / 8);",
                 "      const wireType = key & 7;",
@@ -500,7 +623,7 @@ def _render_ts_common_helpers(features: dict[str, bool]) -> list[str]:
                 "      const entry: Record<string, unknown> = { field: fieldNumber, wire_type: wireType };",
                 "      if (wireType === 0) {",
                 "        const decodedValue = _decode_varint(data, position);",
-                "        entry[\"value\"] = decodedValue[0];",
+                '        entry["value"] = _bigint_to_json_value(decodedValue[0]);',
                 "        position = decodedValue[1];",
                 "      } else if (wireType === 1) {",
                 "        if (position + 8 > data.length) {",
@@ -510,10 +633,12 @@ def _render_ts_common_helpers(features: dict[str, bool]) -> list[str]:
                 "        position += 8;",
                 "        const view = new DataView(slice.buffer, slice.byteOffset, slice.byteLength);",
                 '        entry["value"] = view.getFloat64(0, true);',
-                '        entry["uint64"] = view.getUint32(0, true) + view.getUint32(4, true) * 4294967296;',
+                "        const low = BigInt(view.getUint32(0, true));",
+                "        const high = BigInt(view.getUint32(4, true));",
+                '        entry["uint64"] = _bigint_to_json_value(low + (high << 32n));',
                 "      } else if (wireType === 2) {",
                 "        const decodedLength = _decode_varint(data, position);",
-                "        const length = decodedLength[0];",
+                "        const length = Number(decodedLength[0]);",
                 "        position = decodedLength[1];",
                 "        if (position + length > data.length) {",
                 '          throw new Error("truncated length-delimited field");',
@@ -795,6 +920,7 @@ def _render_ts_endpoint(
     features: dict[str, bool],
 ) -> tuple[list[str], list[str], list[str]]:
     tool_name = effective_tool_name(spec, config)
+    secret_values = spec_secret_literals(spec)
     dynamics = is_dynamic_signature(spec)
     signer_support = dynamics and config.signer_hook
     response_fields = response_fields_for_spec(spec, config)
@@ -849,18 +975,19 @@ def _render_ts_endpoint(
             body.append(
                 f"  const {var_name} = _require_arg({access}, {_js_str(param.name)});"
             )
-        elif param.default_value is not None:
+        elif default_value_for_param(param, secret_values) is not None:
+            safe_default = default_value_for_param(param, secret_values)
             body.append(
-                f"  const {var_name} = {access} === undefined ? {_js_literal(param.default_value)} : {access};"
+                f"  const {var_name} = {access} === undefined ? {_js_literal(safe_default)} : {access};"
             )
         else:
             body.append(f"  const {var_name} = {access};")
 
     path_params = [p for p in spec.params if p.location == "path"]
-    path_literal = spec.path_template
+    path_literal = sanitize_path_template(spec)
     for param in path_params:
         if param.kind == "constant":
-            value = constant_value(param)
+            value = constant_value(param, secret_values)
             if value is not None:
                 path_literal = path_literal.replace("{" + param.name + "}", str(value))
     if not path_literal.startswith("/"):
@@ -887,7 +1014,7 @@ def _render_ts_endpoint(
     if has_query:
         body.append("  const query: Record<string, string> = {};")
         for param in constant_query:
-            value = constant_value(param)
+            value = constant_value(param, secret_values)
             if value is not None:
                 body.append(
                     f"  query[{_js_str(param.name)}] = _to_query_value({_js_literal(value)});"
@@ -1033,7 +1160,7 @@ def _render_ts_endpoint(
                     body.append("  }")
                 else:
                     body.append(assignment)
-        payload_fields = [f"query: {_js_str(spec.graphql_query or '')}"]
+        payload_fields = [f"query: {_js_str(sanitize_graphql_query(spec))}"]
         if spec.graphql_operation:
             payload_fields.append(
                 f"operationName: {_js_str(spec.graphql_operation)}"
@@ -1103,8 +1230,8 @@ def _render_ts_endpoint(
             base_payload = proto_base_payload(spec)
             if base_payload:
                 encoded_expr = (
-                    f"_concat_bytes([{_js_bytes_literal(base_payload)}, "
-                    f"_encode_proto_fields({values_literal}, {desc_literal})])"
+                    f"_merge_proto_fields({_js_bytes_literal(base_payload)}, "
+                    f"{values_literal}, {desc_literal})"
                 )
             else:
                 encoded_expr = f"_encode_proto_fields({values_literal}, {desc_literal})"
@@ -1121,7 +1248,7 @@ def _render_ts_endpoint(
             body_declared = True
         else:
             body.append(
-                f"  body = {_js_bytes_literal(spec.sample_request_body_raw)};"
+                f"  body = {_js_bytes_literal(safe_sample_request_body(spec))};"
             )
             body_declared = True
     elif expects_body:
@@ -1171,7 +1298,7 @@ def _render_ts_endpoint(
                 body.append("  body = new Uint8Array(0);")
             body_declared = True
         else:
-            sample = spec.sample_request_body_raw
+            sample = safe_sample_request_body(spec)
             if sample:
                 body.append(f"  body = {_js_bytes_literal(sample)};")
             elif spec.method.upper() not in {"GET", "HEAD"}:

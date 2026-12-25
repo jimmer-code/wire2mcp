@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import base64
 import json
 import re
+import struct
 from collections.abc import Sequence
 from typing import Any
 
@@ -219,12 +221,64 @@ def binding_lookup(
     return candidate
 
 
-def constant_value(param: ParamSpec) -> Any:
+def _secret_helpers() -> tuple[Any, Any, Any]:
+    from wire2mcp.export import redact
+
+    return redact.is_sensitive_param_name, redact.is_secret_like_text, redact.scrub_secret_text
+
+
+def spec_secret_literals(spec: EndpointSpec) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for param in spec.params:
+        if param.kind != "credential":
+            continue
+        candidate = binding_for_param(param)
+        for value in (candidate.sample_value, f"{candidate.prefix}{candidate.sample_value}"):
+            if value and len(value) >= 4 and value not in seen:
+                seen.add(value)
+                out.append(value)
+    return out
+
+
+def _value_contains_secret(value: Any, secrets: Sequence[str] = ()) -> bool:
+    is_secret_like_text = _secret_helpers()[1]
+    if not isinstance(value, str):
+        return False
+    if secrets and any(secret and secret in value for secret in secrets):
+        return True
+    return bool(is_secret_like_text(value))
+
+
+def constant_value(param: ParamSpec, secrets: Sequence[str] = ()) -> Any:
+    is_sensitive_name, _, scrub = _secret_helpers()
+    value: Any = None
     if param.default_value is not None:
-        return param.default_value
-    if param.example_values:
-        return param.example_values[0]
-    return None
+        value = param.default_value
+    elif param.example_values:
+        value = param.example_values[0]
+    if value is None:
+        return None
+    if is_sensitive_name(param.name):
+        return None
+    if isinstance(value, str):
+        if _value_contains_secret(value, secrets):
+            return None
+        cleaned = scrub(value, secrets)
+        if cleaned != value:
+            return None
+    return value
+
+
+def default_value_for_param(param: ParamSpec, secrets: Sequence[str] = ()) -> Any:
+    if param.default_value is None:
+        return None
+    is_sensitive_name, _, _ = _secret_helpers()
+    if is_sensitive_name(param.name):
+        return None
+    if _value_contains_secret(param.default_value, secrets):
+        return None
+    return param.default_value
 
 
 def effective_tool_name(spec: EndpointSpec, config: ExportConfig) -> str:
@@ -322,7 +376,7 @@ def proto_base_payload(spec: EndpointSpec) -> bytes:
     if not raw:
         return b""
     if spec.protocol == "protobuf":
-        return raw
+        return _sanitize_proto_payload(spec, raw)
     if spec.protocol in {"grpc", "grpc-web", "grpc-web-text"}:
         from wire2mcp.codecs.grpc import decode_grpc_body
 
@@ -335,15 +389,98 @@ def proto_base_payload(spec: EndpointSpec) -> bytes:
             return b""
         for frame in frames:
             if not frame.is_trailer:
-                return frame.payload
+                return _sanitize_proto_payload(spec, frame.payload)
     return b""
+
+
+def safe_sample_request_body(spec: EndpointSpec) -> bytes:
+    raw = spec.sample_request_body_raw
+    if not raw:
+        return b""
+    if spec.protocol == "protobuf":
+        return _sanitize_proto_payload(spec, raw)
+    if spec.protocol in {"grpc", "grpc-web", "grpc-web-text"}:
+        from wire2mcp.codecs.grpc import decode_grpc_body
+
+        content_type = protocol_body_content_type(spec.protocol, spec.request_content_type)
+        try:
+            frames = decode_grpc_body(raw, content_type)
+        except ValueError:
+            return b""
+        rebuilt = bytearray()
+        changed = False
+        for frame in frames:
+            if frame.is_trailer:
+                payload = frame.payload
+                flags = frame.flags
+            else:
+                cleaned = _sanitize_proto_payload(spec, frame.payload)
+                if cleaned != frame.payload:
+                    changed = True
+                payload = cleaned
+                flags = frame.flags & ~0x01
+            rebuilt.extend(struct.pack("!BI", flags, len(payload)))
+            rebuilt.extend(payload)
+        if not changed and not _contains_credential_bytes(spec, raw):
+            return raw
+        encoded = bytes(rebuilt)
+        if spec.protocol == "grpc-web-text":
+            return base64.b64encode(encoded)
+        return encoded
+    return _sanitize_non_proto_sample(spec, raw)
+
+
+def _sanitize_non_proto_sample(spec: EndpointSpec, raw: bytes) -> bytes:
+    from wire2mcp.export import redact
+
+    if any(
+        param.kind == "credential" and param.location == "body" for param in spec.params
+    ):
+        return b""
+    secrets = spec_secret_literals(spec)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return b"" if secrets or any(param.kind == "credential" for param in spec.params) else raw
+    cleaned = text
+    for secret in secrets:
+        if secret and secret in cleaned:
+            cleaned = cleaned.replace(secret, "<redacted>")
+    if redact.scan_for_leaked_secrets(cleaned, secrets):
+        return b""
+    unquoted = re.search(
+        r"(?i)(?<![A-Za-z0-9_])(?:password|passwd|pwd|client_secret|api[_-]?key|"
+        r"apikey|secret|token|authorization)\s*[:=]\s*([^\s&;,\"'`]+)",
+        cleaned,
+    )
+    if unquoted is not None:
+        value = unquoted.group(1)
+        lowered = value.strip().lower()
+        if not (
+            lowered in {"replace_me", "redacted", "<redacted>", "<value>", "none", "null"}
+            or lowered.startswith(("$", "{", "<", "%", "os.environ", "process.env", "wire2mcp_"))
+        ):
+            return b""
+    return cleaned.encode("utf-8")
+
+
+def sanitize_path_template(spec: EndpointSpec) -> str:
+    _, _, scrub = _secret_helpers()
+    return scrub(spec.path_template, spec_secret_literals(spec))
+
+
+def sanitize_graphql_query(spec: EndpointSpec) -> str:
+    _, _, scrub = _secret_helpers()
+    return scrub(spec.graphql_query or "", spec_secret_literals(spec))
 
 
 def has_request_body(spec: EndpointSpec) -> bool:
     if spec.protocol in {"graphql", "form", "protobuf", "grpc", "grpc-web", "grpc-web-text"}:
         return True
     if spec.method.upper() not in {"GET", "HEAD"}:
-        return any(param.location == "body" for param in spec.params)
+        return any(param.location == "body" for param in spec.params) or bool(
+            spec.sample_request_body_raw
+        )
     if any(param.location == "body" for param in spec.params):
         return True
     return bool(spec.sample_request_body_raw) and spec.method.upper() not in {"GET", "HEAD"}
@@ -428,7 +565,9 @@ def ts_type_for_schema(schema: SchemaNode) -> str:
     kind = schema.kind
     if kind == "string":
         base = "string"
-    elif kind == "integer" or kind == "number":
+    elif kind == "integer":
+        base = "number | string | bigint"
+    elif kind == "number":
         base = "number"
     elif kind == "boolean":
         base = "boolean"
@@ -499,6 +638,7 @@ def json_schema_defaults_safe(value: Any) -> Any:
 def build_input_schema(spec: EndpointSpec) -> dict[str, Any]:
     properties: dict[str, Any] = {}
     required: list[str] = []
+    secret_values = spec_secret_literals(spec)
     for param in spec.params:
         if param.kind != "variable":
             continue
@@ -506,7 +646,8 @@ def build_input_schema(spec: EndpointSpec) -> dict[str, Any]:
         if param.note:
             existing = schema.get("description")
             schema["description"] = f"{param.note} ({existing})" if existing else param.note
-        default_value = json_schema_defaults_safe(param.default_value)
+        safe_default = default_value_for_param(param, secret_values)
+        default_value = json_schema_defaults_safe(safe_default)
         if default_value is not None and "default" not in schema:
             schema["default"] = default_value
         properties[param.name] = schema
@@ -587,12 +728,106 @@ def proto_field_descriptor(schema: SchemaNode | None) -> dict[str, Any] | None:
 def proto_param_descriptors(spec: EndpointSpec) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for param in spec.params:
-        if param.location != "body" or param.kind not in {"variable", "constant"}:
+        if param.location != "body" or param.kind not in {"variable", "constant", "credential"}:
             continue
         desc = proto_field_descriptor(param.schema)
         if desc is not None:
             out[param.name] = desc
     return out
+
+
+def _read_varint(data: bytes, pos: int) -> tuple[int, int]:
+    result = 0
+    shift = 0
+    while pos < len(data):
+        byte = data[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return result, pos
+        shift += 7
+        if shift > 63:
+            raise ValueError("varint too long")
+    raise ValueError("truncated varint")
+
+
+def strip_proto_fields(raw: bytes, skip_numbers: set[int]) -> bytes:
+    if not raw or not skip_numbers:
+        return raw
+    out = bytearray()
+    pos = 0
+    try:
+        while pos < len(raw):
+            start = pos
+            key, pos = _read_varint(raw, pos)
+            field_number = key >> 3
+            wire_type = key & 7
+            if field_number == 0:
+                return raw
+            if wire_type == 0:
+                _, pos = _read_varint(raw, pos)
+            elif wire_type == 1:
+                pos += 8
+            elif wire_type == 2:
+                length, pos = _read_varint(raw, pos)
+                pos += length
+            elif wire_type == 5:
+                pos += 4
+            else:
+                return raw
+            if pos > len(raw):
+                return raw
+            if field_number not in skip_numbers:
+                out.extend(raw[start:pos])
+        return bytes(out)
+    except (ValueError, IndexError):
+        return raw
+
+
+def proto_credential_field_numbers(spec: EndpointSpec) -> set[int]:
+    numbers: set[int] = set()
+    for param in spec.params:
+        if param.kind != "credential":
+            continue
+        if param.schema.wire_field_number is not None:
+            numbers.add(param.schema.wire_field_number)
+    return numbers
+
+
+def _contains_credential_bytes(spec: EndpointSpec, raw: bytes) -> bool:
+    if not raw:
+        return False
+    for secret in spec_secret_literals(spec):
+        encoded = secret.encode("utf-8", errors="replace")
+        if len(encoded) >= 4 and encoded in raw:
+            return True
+    return False
+
+
+def _sanitize_proto_payload(spec: EndpointSpec, payload: bytes) -> bytes:
+    if not payload:
+        return b""
+    unknown_body_credential = any(
+        param.kind == "credential"
+        and param.location == "body"
+        and param.schema.wire_field_number is None
+        for param in spec.params
+    )
+    if unknown_body_credential:
+        return b""
+    cleaned = strip_proto_fields(payload, proto_credential_field_numbers(spec))
+    if _contains_credential_bytes(spec, cleaned):
+        return b""
+    try:
+        text_view = cleaned.decode("utf-8", errors="ignore")
+    except Exception:
+        text_view = ""
+    if text_view:
+        from wire2mcp.export import redact
+
+        if redact.scan_for_leaked_secrets(text_view):
+            return b""
+    return cleaned
 
 
 def java_script_string(value: str) -> str:
