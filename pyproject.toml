@@ -21,6 +21,7 @@ classifiers = [
 ]
 requires-python = ">=3.12"
 dependencies = [
+    "cryptography>=44.0.0",
     "httpx[http2,socks]>=0.28.0",
     "rich>=13.9.0",
     "textual>=1.0.0",
@@ -55,7 +56,6 @@ dev = [
     "starlette>=0.46.0",
     "hypercorn>=0.17.3",
     "protobuf>=5.29.0",
-    "cryptography>=44.0.0",
     "curl-cffi>=0.10.0",
     "mcp>=1.2.0",
 ]

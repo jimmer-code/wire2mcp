@@ -13,7 +13,12 @@ from rich.panel import Panel
 from rich.table import Table
 
 from wire2mcp.analysis import analyze_flows
-from wire2mcp.export import export_bundle
+from wire2mcp.export import (
+    build_mcp_bundle,
+    export_bundle,
+    export_spec_bundle,
+    load_endpoints_from_input,
+)
 from wire2mcp.ingest import (
     CaptureConfig,
     get_ca_cert_info,
@@ -21,6 +26,21 @@ from wire2mcp.ingest import (
     start_capture_subprocess,
 )
 from wire2mcp.ir import EndpointSpec, ExportConfig
+from wire2mcp.license import (
+    FREE_BUNDLE_MAX_ENDPOINTS,
+    FREE_SPEC_PREVIEW_ENDPOINTS,
+    PRO_FEATURES,
+    STORE_URL,
+    TOKEN_PREFIX,
+    LicenseError,
+    current_license,
+    exchange_license_code,
+    license_file_path,
+    remove_license_file,
+    resolve_license,
+    save_license_token,
+    upgrade_message,
+)
 from wire2mcp.verify import VerifyReport, report_to_dict, verify_exported_bundle
 
 
@@ -94,6 +114,60 @@ def _build_parser() -> argparse.ArgumentParser:
     tui_parser.add_argument("--insecure", action="store_true")
     tui_parser.add_argument("--no-live", action="store_true")
     tui_parser.add_argument("--allow-mutations", action="store_true")
+
+    export_spec_parser = subparsers.add_parser(
+        "export-spec",
+        help="Generate OpenAPI 3.1, Postman v2.1, and pytest contract tests (Pro)",
+    )
+    export_spec_parser.add_argument("capture_file", type=Path)
+    export_spec_parser.add_argument("-o", "--out", type=Path, required=True)
+    export_spec_parser.add_argument(
+        "--format", choices=("json", "yaml", "both"), default="json", dest="spec_format"
+    )
+    export_spec_parser.add_argument("--title", default=None)
+    export_spec_parser.add_argument("--base-url", default=None)
+    export_spec_parser.add_argument("--insecure", action="store_true")
+    export_spec_parser.add_argument("--no-live", action="store_true")
+    export_spec_parser.add_argument("--allow-mutations", action="store_true")
+    export_spec_parser.add_argument("--prefix", default="")
+    export_spec_parser.add_argument(
+        "--preview",
+        action="store_true",
+        help="Export a 1-endpoint Community preview without a Pro license",
+    )
+
+    bundle_parser = subparsers.add_parser(
+        "bundle",
+        help="Build a turnkey multi-endpoint MCP server project directory (Pro for 3+ endpoints)",
+    )
+    bundle_parser.add_argument("capture_file", type=Path)
+    bundle_parser.add_argument("-o", "--out", type=Path, required=True)
+    bundle_parser.add_argument("--lang", choices=("python", "ts"), default="python")
+    bundle_parser.add_argument("--name", default=None)
+    bundle_parser.add_argument(
+        "--engine", choices=("auto", "httpx", "curl_cffi"), default="auto"
+    )
+    bundle_parser.add_argument("--base-url", default=None)
+    bundle_parser.add_argument("--insecure", action="store_true")
+    bundle_parser.add_argument("--no-live", action="store_true")
+    bundle_parser.add_argument("--allow-mutations", action="store_true")
+    bundle_parser.add_argument("--fields", action="append", default=[])
+    bundle_parser.add_argument("--prefix", default="")
+
+    auth_parser = subparsers.add_parser(
+        "auth", help="Manage offline Ed25519 wire2mcp Pro license keys"
+    )
+    auth_sub = auth_parser.add_subparsers(dest="auth_command", required=True)
+    auth_status = auth_sub.add_parser("status", help="Show license edition and Pro features")
+    auth_status.add_argument("--json", action="store_true", dest="json_output")
+
+    auth_activate = auth_sub.add_parser(
+        "activate", help="Verify an offline w2m_pro_ token or exchange a W2M- code"
+    )
+    auth_activate.add_argument("token_or_key")
+    auth_activate.add_argument("--api-url", default=None)
+
+    auth_sub.add_parser("deactivate", help="Remove the locally stored license file")
 
     return parser
 
@@ -386,6 +460,194 @@ def _cmd_tui(args: argparse.Namespace, _console: Console) -> int:
     return 0
 
 
+def _cmd_export_spec(args: argparse.Namespace, console: Console) -> int:
+    lic = current_license()
+    if lic is None and not args.preview:
+        console.print(
+            Panel(
+                upgrade_message(
+                    "export-spec",
+                    "Run with --preview for a 1-endpoint Community sample (OpenAPI 3.1 + Postman v2.1 + pytest contract test).",
+                ),
+                title="wire2mcp Pro",
+                border_style="yellow",
+            )
+        )
+        return 2
+
+    specs = load_endpoints_from_input(
+        args.capture_file,
+        live_ablate=not bool(args.no_live),
+        allow_mutations=bool(args.allow_mutations),
+        base_url_override=args.base_url,
+        verify_ssl=not bool(args.insecure),
+    )
+    preview_note: str | None = None
+    if lic is None:
+        total = len(specs)
+        specs = specs[:FREE_SPEC_PREVIEW_ENDPOINTS]
+        preview_note = (
+            f"Community preview: exported {len(specs)} of {total} endpoint(s). "
+            f"Upgrade to wire2mcp Pro at {STORE_URL} for full multi-endpoint specs."
+        )
+
+    config = ExportConfig(
+        tool_prefix=args.prefix,
+        verify_ssl=not bool(args.insecure),
+    )
+    title = args.title or args.capture_file.stem or "Captured API"
+    written = export_spec_bundle(
+        specs,
+        args.out,
+        config,
+        title=title,
+        spec_format=args.spec_format,
+        preview_note=preview_note,
+    )
+    table = Table(title=f"wire2mcp export-spec · {args.out}")
+    table.add_column("Artifact")
+    table.add_column("Path")
+    for name, path in written.items():
+        table.add_row(name, str(path))
+    console.print(table)
+    if preview_note:
+        console.print(f"[yellow]{preview_note}[/yellow]")
+    return 0
+
+
+def _cmd_bundle(args: argparse.Namespace, console: Console) -> int:
+    lic = current_license()
+    specs = load_endpoints_from_input(
+        args.capture_file,
+        live_ablate=not bool(args.no_live),
+        allow_mutations=bool(args.allow_mutations),
+        base_url_override=args.base_url,
+        verify_ssl=not bool(args.insecure),
+    )
+    config = ExportConfig(
+        tool_prefix=args.prefix,
+        runtime="python" if args.lang == "python" else "ts",
+        http_engine=args.engine,
+        response_fields=_parse_fields(args.fields),
+        verify_ssl=not bool(args.insecure),
+    )
+    written, skipped = build_mcp_bundle(
+        specs,
+        args.out,
+        lang=args.lang,
+        package_name=args.name,
+        config=config,
+        is_pro=lic is not None,
+    )
+    table = Table(title=f"wire2mcp bundle ({args.lang}) · {args.out}")
+    table.add_column("Artifact")
+    table.add_column("Path")
+    for name, path in written.items():
+        table.add_row(name, str(path))
+    console.print(table)
+    if lic is None:
+        detail = (
+            f"Community edition bundled {len(specs) - skipped} of {len(specs)} endpoint(s) "
+            f"(limit {FREE_BUNDLE_MAX_ENDPOINTS}). "
+            "Pro unlocks unlimited endpoints, Dockerfile, Claude/Cursor mcp-config.json, and openapi.json."
+        )
+        console.print(Panel(upgrade_message("full bundle", detail), title="Community preview", border_style="yellow"))
+    return 0
+
+
+def _cmd_auth(args: argparse.Namespace, console: Console) -> int:
+    sub = args.auth_command
+    if sub == "status":
+        lic, error = resolve_license()
+        if args.json_output:
+            payload: dict[str, Any] = {
+                "edition": lic.edition_label if lic else "Community (MIT)",
+                "pro": lic is not None,
+                "license_id": lic.license_id if lic else None,
+                "tier": lic.tier if lic else None,
+                "seats": lic.seats if lic else None,
+                "source": lic.source if lic else None,
+                "expires_at": lic.expires_at if lic else None,
+                "license_file": str(license_file_path()),
+                "unlocked_features": [name for name, _ in PRO_FEATURES] if lic else [],
+                "store_url": STORE_URL,
+                "error": error,
+            }
+            _print_json(payload)
+            return 0
+        if lic is not None:
+            feature_lines = "\n".join(f"  + {name}: {desc}" for name, desc in PRO_FEATURES)
+            console.print(
+                Panel(
+                    f"Edition: {lic.edition_label}\n"
+                    f"License ID: {lic.license_id}\n"
+                    f"Seats: {lic.seats}\n"
+                    f"Source: {lic.source} ({license_file_path()})\n"
+                    f"Unlocked Pro features:\n{feature_lines}",
+                    title="wire2mcp auth status",
+                    border_style="green",
+                )
+            )
+            return 0
+        lines = [
+            "Edition: Community (MIT)",
+            f"License file: {license_file_path()}",
+        ]
+        if error:
+            lines.append(f"Warning: {error}")
+        lines.append("Locked Pro features:")
+        for name, desc in PRO_FEATURES:
+            lines.append(f"  - {name}: {desc}")
+        lines.append(f"Upgrade: {STORE_URL}")
+        console.print(Panel("\n".join(lines), title="wire2mcp auth status"))
+        return 0
+
+    if sub == "activate":
+        raw = str(args.token_or_key).strip()
+        if not raw:
+            raise LicenseError("Provide a w2m_pro_... offline token or W2M-... order code")
+        if raw.startswith(TOKEN_PREFIX):
+            path = save_license_token(raw)
+            lic = current_license()
+            if lic is None:
+                # Re-verify directly in case WIRE2MCP_LICENSE env var shadows the saved file.
+                from wire2mcp.license import verify_license_token
+
+                lic = verify_license_token(raw, source="file")
+            console.print(
+                f"[green]Activated {lic.edition_label}[/green] "
+                f"(id={lic.license_id}, seats={lic.seats}) -> {path}"
+            )
+            return 0
+        token = exchange_license_code(raw, api_url=args.api_url)
+        path = save_license_token(token, code=raw)
+        from wire2mcp.license import verify_license_token
+
+        lic = verify_license_token(token, source="file")
+        console.print(
+            f"[green]Exchanged and activated {lic.edition_label}[/green] "
+            f"(id={lic.license_id}, seats={lic.seats}) -> {path}"
+        )
+        return 0
+
+    if sub == "deactivate":
+        removed = remove_license_file()
+        path = license_file_path()
+        if removed:
+            console.print(f"Removed license file: {path}")
+        else:
+            console.print(f"No license file found at: {path}")
+        import os
+
+        if os.environ.get("WIRE2MCP_LICENSE", "").strip():
+            console.print(
+                "[yellow]Note:[/yellow] WIRE2MCP_LICENSE environment variable is still set."
+            )
+        return 0
+
+    raise ValueError(f"Unknown auth subcommand: {sub}")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -394,9 +656,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         "inspect": _cmd_inspect,
         "ablate": _cmd_ablate,
         "export": _cmd_export,
+        "export-spec": _cmd_export_spec,
+        "bundle": _cmd_bundle,
         "verify": _cmd_verify,
         "capture": _cmd_capture,
         "tui": _cmd_tui,
+        "auth": _cmd_auth,
     }
     handler = commands[args.command]
     try:

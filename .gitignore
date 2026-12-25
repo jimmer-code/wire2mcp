@@ -5,3 +5,4 @@ tests/target_server/.certs/
 .venv/
 node_modules/
 .audit/
+store/data/

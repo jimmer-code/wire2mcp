@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from wire2mcp.export._common import mcp_tools_list
+from wire2mcp.export.bundle import build_mcp_bundle
 from wire2mcp.export.curl_cmd import generate_curl_command, generate_curl_commands
 from wire2mcp.export.mcp_python import generate_mcp_python
 from wire2mcp.export.mcp_ts import generate_mcp_ts
@@ -15,20 +16,33 @@ from wire2mcp.export.redact import (
     render_env_template,
     scan_for_leaked_secrets,
 )
+from wire2mcp.export.spec import (
+    export_spec_bundle,
+    generate_contract_tests,
+    generate_openapi_spec,
+    generate_postman_collection,
+    load_endpoints_from_input,
+)
 from wire2mcp.export.ts_client import generate_ts_client
 from wire2mcp.ir import EndpointSpec, ExportConfig
 
 __all__ = [
     "SecretLeakError",
     "assert_no_leaks",
+    "build_mcp_bundle",
     "export_bundle",
+    "export_spec_bundle",
     "extract_secret_bindings",
+    "generate_contract_tests",
     "generate_curl_command",
     "generate_curl_commands",
     "generate_mcp_python",
     "generate_mcp_ts",
+    "generate_openapi_spec",
+    "generate_postman_collection",
     "generate_python_client",
     "generate_ts_client",
+    "load_endpoints_from_input",
     "render_env_template",
     "scan_for_leaked_secrets",
 ]

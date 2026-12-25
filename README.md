@@ -92,9 +92,41 @@ Exported files in `./out`:
 | `wire2mcp inspect <file>` | Offline clustering and endpoint summary (never sends HTTP requests) | `--json` |
 | `wire2mcp ablate <file>` | Empirical header, cookie, and query ablation with TLS and signature diagnosis | `--base-url`, `--insecure`, `--no-live`, `--allow-mutations`, `--json` |
 | `wire2mcp export <file> -o <dir>` | Analyze and export code and MCP servers with automatic secret-leak scanning | `--runtime python\|ts\|both`, `--engine auto\|httpx\|curl_cffi`, `--fields`, `--prefix`, `--verify`, `--allow-mutations`, `--no-live`, `--insecure` |
+| `wire2mcp export-spec <file> -o <dir>` | Generate OpenAPI 3.1, Postman v2.1, and executable `pytest` contract tests (**Pro**; `--preview` emits 1 endpoint free) | `--format json\|yaml\|both`, `--title`, `--preview`, `--prefix`, `--base-url`, `--no-live`, `--insecure` |
+| `wire2mcp bundle <file> -o <dir>` | Build a turnkey multi-endpoint MCP Server project directory (**Pro** unlocks 3+ endpoints, `Dockerfile`, `mcp-config.json`, `openapi.json`) | `--lang python\|ts`, `--name`, `--engine auto\|httpx\|curl_cffi`, `--fields`, `--prefix`, `--base-url`, `--no-live`, `--insecure` |
+| `wire2mcp auth <status\|activate\|deactivate>` | Manage offline-verifiable Ed25519 Pro license keys (`w2m_pro_...` or `W2M-...` exchange) | `--api-url`, `--json` |
 | `wire2mcp verify <file> <dir>` | Run `ruff`, `pyright`, `tsc --noEmit --strict`, leak scan, and isolated live replay checks | `--base-url`, `--insecure`, `--no-live`, `--allow-mutations`, `--json` |
 | `wire2mcp capture` | Print mitmproxy CA instructions or start a local `mitmdump` JSONL capture session | `--cert-info`, `--host`, `--port`, `--out`, `--mitm`, `--insecure` |
 | `wire2mcp tui <file>` | Launch the Textual terminal workbench (`q` quit, `e` export, `1`/`2`/`3` tabs) | `--base-url`, `--insecure`, `--no-live`, `--allow-mutations` |
+
+## Community (MIT) vs Pro
+
+The core `wire2mcp` CLI stays MIT-licensed and genuinely useful forever. Optional Pro licenses are verified **100% offline** via Ed25519 signatures (zero telemetry, no phone-home).
+
+| Feature | Community (MIT Free) | Pro Indie ($39 Lifetime) | Pro Team ($99 · 5 Seats) |
+| --- | --- | --- | --- |
+| HAR / `.mitm` / live capture & QuickXplain ablation | Yes | Yes | Yes |
+| Python, TypeScript, `curl`, and stdio MCP export | Yes | Yes | Yes |
+| Secret leak gate & replay verifier | Yes | Yes | Yes |
+| `wire2mcp export-spec` (OpenAPI 3.1 + Postman v2.1 + `pytest` contract tests) | 1-endpoint `--preview` | Unlimited endpoints | Unlimited endpoints |
+| `wire2mcp bundle` (multi-endpoint MCP Server project) | Up to 2 endpoints | Unlimited + `Dockerfile` + `mcp-config.json` + `openapi.json` | Unlimited + `Dockerfile` + `mcp-config.json` + `openapi.json` |
+| Offline Ed25519 key & CI `WIRE2MCP_LICENSE` support | - | 1 seat | 5 seats |
+
+Get a lifetime key at [https://br.acity.me/store/wire2mcp](https://br.acity.me/store/wire2mcp):
+
+```bash
+# Activate with a signed offline token or exchange a short order code
+wire2mcp auth activate w2m_pro_<payload>.<signature>
+wire2mcp auth status
+
+# Generate OpenAPI 3.1, Postman v2.1, and pytest contract tests
+wire2mcp export-spec session.har -o ./spec --format both --no-live
+
+# Build a deployable multi-endpoint MCP server project (Python or Node 24 TypeScript)
+wire2mcp bundle session.har -o ./my-mcp --lang ts --name my-api-mcp --no-live
+```
+
+For CI or headless environments, pass `WIRE2MCP_LICENSE=w2m_pro_...` instead of activating a local file (`~/.config/wire2mcp/license.json`, mode `0600`).
 
 ## Connecting exported MCP servers
 
