@@ -30,9 +30,8 @@ PRODUCT_ID = "wire2mcp-pro"
 FREE_BUNDLE_MAX_ENDPOINTS = 2
 FREE_SPEC_PREVIEW_ENDPOINTS = 1
 
-# Production operator: replace with WIRE2MCP_ED25519_PUBLIC_KEY output from
-# `node store/scripts/keygen.mjs`. Never commit any private key.
-DEFAULT_PUBLIC_KEY_B64 = "8yW5Np6njo8j0eZZTn4uFtqS-wYV4XTqDtfIChJEw3w"
+# Production Ed25519 public key (raw 32-byte base64url). Never commit any private key.
+DEFAULT_PUBLIC_KEY_B64 = "QxtBN6kNgk3l9PT4ku-T-L1wNNGOu4zM31dw0hcNW5w"
 
 VALID_TIERS = frozenset({"indie", "team"})
 
