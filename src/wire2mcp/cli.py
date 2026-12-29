@@ -115,6 +115,15 @@ def _build_parser() -> argparse.ArgumentParser:
     tui_parser.add_argument("--no-live", action="store_true")
     tui_parser.add_argument("--allow-mutations", action="store_true")
 
+    studio_parser = subparsers.add_parser("studio", help="Open the local browser workbench")
+    studio_parser.add_argument("capture_file", type=Path, nargs="?")
+    studio_parser.add_argument("--host", default="127.0.0.1", help="Loopback address")
+    studio_parser.add_argument("--port", type=int, default=0, help="Listen port (0 picks a free port)")
+    studio_parser.add_argument("--no-open", action="store_true", help="Print the URL without opening a browser")
+    studio_parser.add_argument("--no-live", action="store_true", help="Disable live replay")
+    studio_parser.add_argument("--base-url", help="HTTP(S) origin for user-initiated live replay")
+    studio_parser.add_argument("--allow-mutations", action="store_true", help="Allow live replay of writes")
+
     export_spec_parser = subparsers.add_parser(
         "export-spec",
         help="Generate OpenAPI 3.1, Postman v2.1, and pytest contract tests (Pro)",
@@ -460,6 +469,21 @@ def _cmd_tui(args: argparse.Namespace, _console: Console) -> int:
     return 0
 
 
+def _cmd_studio(args: argparse.Namespace, _console: Console) -> int:
+    from wire2mcp.studio import serve
+
+    serve(
+        args.capture_file,
+        host=args.host,
+        port=args.port,
+        open_browser=not args.no_open,
+        base_url=args.base_url,
+        no_live=args.no_live,
+        allow_mutations=args.allow_mutations,
+    )
+    return 0
+
+
 def _cmd_export_spec(args: argparse.Namespace, console: Console) -> int:
     lic = current_license()
     if lic is None and not args.preview:
@@ -661,6 +685,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "verify": _cmd_verify,
         "capture": _cmd_capture,
         "tui": _cmd_tui,
+        "studio": _cmd_studio,
         "auth": _cmd_auth,
     }
     handler = commands[args.command]

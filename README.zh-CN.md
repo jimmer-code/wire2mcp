@@ -48,6 +48,20 @@ cd wire2mcp
 uv sync --all-extras
 ```
 
+### 本地浏览器工作台
+
+```bash
+uv run wire2mcp studio
+uv run wire2mcp studio session.har --no-live --no-open
+uv run wire2mcp studio session.mitm --base-url http://127.0.0.1:8080
+```
+
+Studio 默认监听 `127.0.0.1`，自动选择空闲端口并打印本地地址。可用 `--host` 指定回环地址，用 `--port` 指定端口。拖入 HAR 或 mitmproxy 文件，或点击 **Try demo** 加载内置示例。导入时仅做离线分析。点击 **Live replay** 会将当前接口的请求和捕获的凭据发送到 `--base-url` 指定的目标，回放写操作还需显式传入 `--allow-mutations`。
+
+勾选接口后可预览并下载 ZIP，根目录包含客户端，`spec/` 包含接口规范，`bundle/` 包含 MCP 工程。使用附带的 MCP 配置时，以解压后的 `bundle/` 为工作目录。运行 `wire2mcp auth activate` 后，点击 **Refresh license** 即可刷新授权。
+
+### 终端工作流
+
 1. 离线查看抓包中的接口（绝不向目标发请求）：
 
 ```bash

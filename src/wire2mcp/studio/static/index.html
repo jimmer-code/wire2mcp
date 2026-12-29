@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#ffffff">
+  <title>wire2mcp Studio</title>
+  <link rel="stylesheet" href="/studio.css">
+  <script defer src="/studio.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8"/><path d="M4 16h5l3-9 5 18 4-14 2 5h5"/></svg>wire2mcp <span>Studio</span></div>
+    <div id="capture" class="truncate"></div>
+    <button id="license" class="quiet" title="Refresh license" data-icon="refresh">License</button>
+    <button id="theme" class="quiet" aria-label="Toggle dark mode" title="Toggle dark mode" data-icon="moon"></button>
+    <button id="demo" class="quiet" data-icon="sample">Load demo</button>
+    <button id="import" data-icon="upload">Import<span class="wide"> capture</span></button>
+    <input id="file" type="file" accept=".har,.mitm" hidden>
+  </header>
+  <div id="message" role="status" hidden></div>
+  <nav id="workspace" aria-label="Workspace" hidden>
+    <button data-panel="endpoints" data-icon="list">Endpoints</button>
+    <button data-panel="inspect" data-icon="diff">Inspect</button>
+    <button data-panel="export" data-icon="code">Export</button>
+  </nav>
+  <div id="empty" hidden>
+    <div data-icon="upload"></div>
+    <h1>Drop a capture here</h1>
+    <p>Inspect a HAR or mitmproxy session locally.</p>
+    <div class="line"><button id="choose" class="primary">Choose file</button><button id="sample">Try demo</button></div>
+  </div>
+  <main hidden data-panel="inspect">
+    <aside id="endpoints" aria-label="Endpoints">
+      <div class="sidehead">
+        <div class="line">
+          <h2>Endpoints</h2><span id="count"></span>
+          <select id="group" aria-label="Group endpoints by">
+            <option value="">Group by</option>
+            <option value="protocol">Protocol</option>
+            <option value="method">Method</option>
+            <option value="samples">Samples</option>
+            <option value="auth">Auth</option>
+            <option value="tls">TLS / JA3</option>
+          </select>
+        </div>
+        <label class="search" data-icon="search"><input type="search" aria-label="Search endpoints" placeholder="Filter endpoints" id="search"></label>
+        <label class="line"><input type="checkbox" id="all" aria-label="Select visible endpoints"><span id="selection"></span></label>
+      </div>
+      <div id="list"></div>
+    </aside>
+    <section id="inspect" aria-label="Endpoint inspector">
+      <div class="route">
+        <h1><span id="method"></span><span id="path"></span></h1>
+        <div class="line" id="meta"></div>
+      </div>
+      <nav id="tabs" aria-label="Endpoint details">
+        <button data-view="diff" data-icon="diff" aria-pressed="true">Ablation diff</button>
+        <button data-view="decoded" data-icon="code" aria-pressed="false">Decoded</button>
+        <button data-view="schema" data-icon="tree" aria-pressed="false">Schema</button>
+      </nav>
+      <div id="diff">
+        <div class="analysis">
+          <div class="line">
+            <strong id="reduction"></strong>
+            <span id="removed"></span>
+            <span id="verification"></span>
+          </div>
+          <progress id="noise" aria-label="Noise removed"></progress>
+        </div>
+        <div class="controls line">
+          <button id="offline" data-icon="refresh">Run offline</button>
+          <button id="live" data-icon="play">Live replay</button>
+          <span id="probes"></span>
+        </div>
+        <div id="lock"></div>
+        <details id="diagnostics">
+          <summary><span id="tls"></span><span id="signature"></span></summary>
+          <div id="reasons"></div>
+        </details>
+        <table aria-label="Ablation diff">
+          <colgroup><col class="key"><col><col class="decision"></colgroup>
+          <thead><tr><th scope="col">Field</th><th scope="col">Captured value</th><th scope="col">After ablation</th></tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+        <p id="noRows" hidden>No headers, cookies or query parameters.</p>
+      </div>
+      <div id="data" hidden></div>
+    </section>
+    <section id="export" aria-label="Export">
+      <div class="settings">
+        <div class="line"><h2>MCP bundle</h2><span id="included"></span>
+          <select id="lang" aria-label="Bundle language"><option value="python">Python</option><option value="ts">TypeScript</option></select>
+        </div>
+        <div class="names">
+          <label>Prefix<input id="prefix" placeholder="Optional" spellcheck="false" autocapitalize="none"></label>
+          <label>Tool name <span id="excluded" hidden>· Excluded</span><input id="tool" spellcheck="false" autocapitalize="none"></label>
+        </div>
+        <label class="line"><input id="full" type="checkbox">Full OpenAPI spec<span id="spec"></span></label>
+      </div>
+      <div id="gate" hidden>
+        <h3>Unlock with Pro</h3>
+        <p>Community exports up to two endpoints and includes a spec for the first. Activate Pro in your terminal.</p>
+        <code>wire2mcp auth activate &lt;key&gt;</code>
+        <button id="refresh" data-icon="refresh">Refresh license</button>
+      </div>
+      <div class="editor" id="editor">
+        <div class="line filebar">
+          <select id="files" aria-label="Preview file"></select>
+          <button id="copy" data-icon="copy" title="Copy file" aria-label="Copy file"></button>
+          <button id="expand" data-icon="expand" title="Expand preview" aria-label="Expand preview" aria-pressed="false"></button>
+        </div>
+        <pre id="code" tabindex="0" aria-label="Generated file"></pre>
+      </div>
+      <div class="line bottom">
+        <span id="leaks" role="status"></span>
+        <button id="download" class="primary" data-icon="download" disabled>Download ZIP</button>
+      </div>
+    </section>
+  </main>
+  <div id="drop" hidden>Drop HAR or mitmproxy file</div>
+</body>
+</html>

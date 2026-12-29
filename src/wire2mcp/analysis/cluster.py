@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 
 from wire2mcp.ir import CanonicalFlow, EndpointCluster, GraphqlOpType, ProtocolKind
 
@@ -166,7 +166,7 @@ def _split_path(path: str) -> list[str]:
     return stripped.split("/") if stripped else []
 
 
-def _peer_varies(parts: list[str], index: int, peer_paths: Sequence[str]) -> bool:
+def _peer_varies(parts: list[str], index: int, peer_paths: Collection[str]) -> bool:
     if index <= 0:
         return False
     if _context_param_name(parts, index) is None and index == len(parts) - 1:
@@ -187,7 +187,7 @@ def _peer_varies(parts: list[str], index: int, peer_paths: Sequence[str]) -> boo
 
 def normalize_path(
     path: str,
-    peer_paths: Sequence[str] = (),
+    peer_paths: Collection[str] = (),
 ) -> tuple[str, tuple[str, ...]]:
     """Normalize dynamic path segments to `{param_name}` and return parameter names."""
 
@@ -265,58 +265,45 @@ def cluster_flows(flows: Sequence[CanonicalFlow]) -> list[EndpointCluster]:
     """Filter noise and cluster flows into logical API endpoints."""
 
     usable = [flow for flow in flows if not is_noise_flow(flow)]
-    path_peers: dict[int, list[str]] = {}
-    for index, flow in enumerate(usable):
+    # A peer only matters when a path segment differs. Share distinct paths across samples.
+    peer_paths: dict[tuple[str, str, str, int], set[str]] = {}
+    for flow in usable:
         req = flow.request
-        peers = [
-            other.request.path
-            for other_index, other in enumerate(usable)
-            if other_index != index
-            and other.request.method.upper() == req.method.upper()
-            and other.request.scheme == req.scheme
-            and other.request.host == req.host
-            and other.request.port == req.port
-        ]
-        path_peers[index] = peers
+        scope = (req.method.upper(), req.scheme, req.host, req.port)
+        peer_paths.setdefault(scope, set()).add(req.path)
 
     grouped: dict[tuple[object, ...], list[CanonicalFlow]] = {}
-    order: list[tuple[object, ...]] = []
-    normalized_by_flow: dict[str, tuple[str, tuple[str, ...], ProtocolKind, str | None, GraphqlOpType | None]] = {}
-
-    for index, flow in enumerate(usable):
+    metadata: dict[
+        tuple[object, ...], tuple[str, tuple[str, ...], ProtocolKind, str | None, GraphqlOpType | None]
+    ] = {}
+    for flow in usable:
         req = flow.request
-        normalized_path, param_names = normalize_path(req.path, path_peers[index])
+        scope = (req.method.upper(), req.scheme, req.host, req.port)
+        normalized_path, param_names = normalize_path(req.path, peer_paths[scope])
         protocol = _flow_protocol(flow)
         graphql_key, op_name, op_type = _graphql_operation_key(flow)
         grpc_variant = protocol if protocol.startswith("grpc") else ""
         key: tuple[object, ...] = (
-            req.method.upper(),
-            req.scheme,
-            req.host,
-            req.port,
+            *scope,
             normalized_path,
             graphql_key if protocol == "graphql" else "",
             grpc_variant,
         )
         if key not in grouped:
             grouped[key] = []
-            order.append(key)
+            metadata[key] = (
+                normalized_path,
+                param_names,
+                protocol,
+                op_name if protocol == "graphql" else None,
+                op_type,
+            )
         grouped[key].append(flow)
-        normalized_by_flow[flow.flow_id] = (
-            normalized_path,
-            param_names,
-            protocol,
-            op_name if protocol == "graphql" else None,
-            op_type,
-        )
 
     clusters: list[EndpointCluster] = []
-    for key in order:
-        cluster_flows_list = grouped[key]
+    for key, cluster_flows_list in grouped.items():
         rep = cluster_flows_list[0]
-        normalized_path, param_names, protocol, op_name, op_type = normalized_by_flow[
-            rep.flow_id
-        ]
+        normalized_path, param_names, protocol, op_name, op_type = metadata[key]
         cluster_id = hashlib.sha256(
             "|".join(str(part) for part in key).encode("utf-8")
         ).hexdigest()[:12]

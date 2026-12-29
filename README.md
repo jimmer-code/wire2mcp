@@ -64,6 +64,16 @@ Inspect the bundled adversarial `.mitm` fixture offline (zero network requests):
 uv run wire2mcp inspect tests/fixtures/dirty_session.mitm
 ```
 
+Open Studio in your browser. Drop a HAR or mitmproxy file onto the page or choose **Try demo** to use the bundled sample.
+
+```bash
+uv run wire2mcp studio
+uv run wire2mcp studio session.har --no-live --no-open
+uv run wire2mcp studio session.mitm --base-url http://127.0.0.1:8080
+```
+
+Studio prints its loopback URL and starts with offline analysis. **Live replay** sends the selected request, including captured credentials, to the origin supplied with `--base-url`. Writes require `--allow-mutations`. Select endpoints to preview and download a ZIP containing clients, a `spec/` directory, and an MCP project in `bundle/`. Run the included MCP configuration from the extracted `bundle/` directory. After `wire2mcp auth activate`, click **Refresh license** to unlock Pro in the running session.
+
 Open the interactive terminal UI (TUI) to browse endpoints, parameter classifications, schemas, and generated code:
 
 ```bash
@@ -98,6 +108,7 @@ Exported files in `./out`:
 | `wire2mcp verify <file> <dir>` | Run `ruff`, `pyright`, `tsc --noEmit --strict`, leak scan, and isolated live replay checks | `--base-url`, `--insecure`, `--no-live`, `--allow-mutations`, `--json` |
 | `wire2mcp capture` | Print mitmproxy CA instructions or start a local `mitmdump` JSONL capture session | `--cert-info`, `--host`, `--port`, `--out`, `--mitm`, `--insecure` |
 | `wire2mcp tui <file>` | Launch the Textual terminal workbench (`q` quit, `e` export, `1`/`2`/`3` tabs) | `--base-url`, `--insecure`, `--no-live`, `--allow-mutations` |
+| `wire2mcp studio [file]` | Open the local browser workbench on a free port | `--host`, `--port`, `--no-open`, `--base-url`, `--no-live`, `--allow-mutations` |
 
 ## Community (MIT) vs Pro
 
@@ -241,6 +252,12 @@ The test suite includes an adversarial local target server (`tests/target_server
 uv run ruff check src/wire2mcp tests/
 uv run pyright src/wire2mcp
 uv run pytest -v
+```
+
+Run the Studio browser test with Playwright and its Chromium installation available locally.
+
+```bash
+uv run --with playwright python -m pytest tests/studio_playwright.py -q
 ```
 
 To regenerate the `.har` and `.mitm` fixtures through a live local `mitmdump` session:

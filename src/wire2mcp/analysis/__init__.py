@@ -215,7 +215,26 @@ def analyze_flows(
 ) -> list[EndpointSpec]:
     """Cluster, ablate, classify, and schema-infer canonical flows into endpoint specs."""
 
-    clusters = cluster_flows(flows)
+    return analyze_clusters(
+        cluster_flows(flows),
+        live_ablate=live_ablate,
+        allow_mutations=allow_mutations,
+        base_url_override=base_url_override,
+        verify_ssl=verify_ssl,
+        response_projection=response_projection,
+    )
+
+
+def analyze_clusters(
+    clusters: Sequence[EndpointCluster],
+    *,
+    live_ablate: bool,
+    allow_mutations: bool = False,
+    base_url_override: str | None = None,
+    verify_ssl: bool = True,
+    response_projection: Sequence[str] = (),
+) -> list[EndpointSpec]:
+    """Build one spec per cluster in capture order, preserving unique tool names."""
     specs: list[EndpointSpec] = []
     used_names: set[str] = set()
     projection = tuple(response_projection)
@@ -278,6 +297,7 @@ def analyze_flows(
 __all__ = [
     "ReplayResult",
     "ablate_cluster",
+    "analyze_clusters",
     "analyze_flows",
     "classify_cluster_params",
     "cluster_flows",

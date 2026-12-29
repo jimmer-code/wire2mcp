@@ -63,6 +63,9 @@ dev = [
 [tool.hatch.build.targets.wheel]
 packages = ["src/wire2mcp"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"tests/fixtures/dirty_session.mitm" = "wire2mcp/studio/dirty_session.mitm"
+
 [tool.ruff]
 target-version = "py312"
 line-length = 100
