@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 import json
 import re
-import tempfile
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -62,7 +61,7 @@ def _selection(specs: tuple[EndpointSpec, ...], options: dict[str, Any]) -> list
 
 
 def build_files(
-    specs: tuple[EndpointSpec, ...], options: dict[str, Any]
+    specs: tuple[EndpointSpec, ...], options: dict[str, Any], root: Path
 ) -> tuple[dict[str, str], bool]:
     selected = _selection(specs, options)
     lang = options.get("lang", "python")
@@ -76,22 +75,20 @@ def build_files(
         )
 
     config = ExportConfig(tool_prefix=options.get("prefix", ""), runtime="both")
-    with tempfile.TemporaryDirectory(prefix="wire2mcp-export-") as folder:
-        root = Path(folder)
-        export_bundle(selected, root, config)
-        export_spec_bundle(
-            selected if full_spec else selected[:FREE_SPEC_PREVIEW_ENDPOINTS],
-            root / "spec",
-            config,
-            spec_format="both",
-            preview_note=None if full_spec else "Single-endpoint preview",
-        )
-        build_mcp_bundle(selected, root / "bundle", lang=lang, config=config, is_pro=pro)
-        files = {
-            path.relative_to(root).as_posix(): path.read_text(encoding="utf-8")
-            for path in sorted(root.rglob("*"))
-            if path.is_file()
-        }
+    export_bundle(selected, root, config)
+    export_spec_bundle(
+        selected if full_spec else selected[:FREE_SPEC_PREVIEW_ENDPOINTS],
+        root / "spec",
+        config,
+        spec_format="both",
+        preview_note=None if full_spec else "Single-endpoint preview",
+    )
+    build_mcp_bundle(selected, root / "bundle", lang=lang, config=config, is_pro=pro)
+    files = {
+        path.relative_to(root).as_posix(): path.read_text(encoding="utf-8")
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
 
     if pro:
         # The CLI writes absolute paths. An archive must run from its extracted bundle directory.
@@ -100,6 +97,7 @@ def build_files(
         for server in manifest["mcpServers"].values():
             server["args"][-1] = Path(server["args"][-1]).name
         files[config_path] = json.dumps(manifest, indent=2) + "\n"
+        (root / config_path).write_text(files[config_path], encoding="utf-8")
     assert_no_leaks(files, extract_secret_bindings(selected))
     return files, pro
 

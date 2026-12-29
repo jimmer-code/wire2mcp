@@ -54,7 +54,7 @@ h1 { font-size: 1.44rem; letter-spacing: -.025em; }
 h2 { font-size: 1.14rem; letter-spacing: -.015em; }
 h3 { font-size: 1rem; }
 code, pre { font-family: var(--mono); }
-button, input, select {
+button, input, select, textarea {
   font: inherit;
   color: inherit;
   background: var(--bg);
@@ -99,6 +99,34 @@ header {
 #import { gap: 0; }
 #import svg { margin-right: 7px; }
 .wide { margin-left: .3em; }
+dialog {
+  color: var(--ink);
+  background: var(--bg);
+  width: min(580px, 100% - 28px);
+  max-width: none;
+  max-height: calc(100dvh - 32px);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 20px;
+  box-shadow: 0 18px 64px #0003;
+  overscroll-behavior: contain;
+}
+dialog::backdrop { background: #0b162b66; touch-action: none; }
+#example { color: var(--accent); margin-left: auto; }
+#curlHint { color: var(--dim); margin: 6px 0 14px; text-wrap: pretty; }
+#command {
+  display: block;
+  width: 100%;
+  height: clamp(128px, 32dvh, 232px);
+  padding: 14px;
+  color: var(--ink);
+  background: var(--panel);
+  font: 13px/1.7 var(--mono);
+  resize: vertical;
+  margin-bottom: 16px;
+}
+#curlError:not(:empty) { margin-bottom: 12px; }
+dialog .line span { color: var(--dim); margin-right: auto; font-size: 12px; gap: 5px; }
 #message { background: var(--active); padding: 8px 18px; max-height: 20dvh; overflow: auto; }
 #empty { flex-direction: column; justify-content: center; flex: 1; gap: 12px; }
 #empty svg { color: var(--accent); width: 38px; height: 38px; }
@@ -214,6 +242,14 @@ pre { font: 12px/1.75 var(--mono); tab-size: 4; }
 .comment { color: #93a4bb; }
 .keyword { color: #c7a4ff; }
 .string { color: #83dbc5; }
+.doctor { padding: 10px 14px; background: var(--bg); border-bottom: 1px solid var(--line); }
+#doctor { margin-left: auto; font-size: 12px; }
+#health { font-size: 12px; font-weight: 600; }
+#health:not(:empty) { padding: 2px 6px; border-radius: 4px; background: color-mix(in srgb, currentColor 10%, transparent); }
+#checks { font-size: 12px; color: var(--dim); }
+#checks .line { justify-content: space-between; gap: 12px; margin-top: 6px; }
+#checks span:first-child { flex: none; }
+#checks span:last-child { text-align: right; }
 .bottom { padding: 14px; background: var(--bg); flex-wrap: wrap; }
 #leaks { font-size: 12px; gap: 5px; font-weight: 550; }
 @media (hover: hover) and (pointer: fine) {
@@ -243,8 +279,12 @@ pre { font: 12px/1.75 var(--mono); tab-size: 4; }
   header { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 4px; padding: 8px 12px; }
   .brand { margin-right: auto; font-size: 16px; }
   #theme, #license { justify-self: end; }
-  #capture { order: 1; margin: 0 auto 0 0; padding: 0; border: none; flex: 1 1 0; font-size: 12px; }
-  #demo, #import { order: 2; justify-self: end; }
+  #capture { display: none; }
+  .imports { grid-column: 1 / -1; justify-content: space-between; gap: 4px; }
+  dialog { padding: 14px; }
+  #command { padding: 10px; }
+  dialog .line { flex-wrap: wrap; }
+  dialog .line:last-child { justify-content: end; }
   header button { padding-inline: 7px; }
   .wide { display: none; }
   nav { justify-content: space-between; gap: 4px; padding-inline: 12px; }
@@ -278,13 +318,15 @@ pre { font: 12px/1.75 var(--mono); tab-size: 4; }
   .controls button { padding-inline: 7px; }
 }
 @media (max-width: 350px) {
+  dialog .line span { display: none; }
+  #paste { font-size: 12px; }
   .brand { font-size: 14px; gap: 2px; }
   .brand svg { width: 22px; height: 22px; }
   #demo, #import, #license { padding-inline: 4px; font-size: 12px; }
   #license svg { display: none; }
 }
 @media (pointer: coarse) {
-  input, select, .names input, .filebar select, #lang { font-size: 16px; }
+  input, select, #command, .names input, .filebar select, #lang { font-size: 16px; }
   button, select, summary, label.line { min-height: 44px; }
   input[type=checkbox] { width: 20px; height: 20px; }
   .endpoint input { outline-offset: 3px; }

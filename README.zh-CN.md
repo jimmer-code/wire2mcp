@@ -60,6 +60,16 @@ Studio 默认监听 `127.0.0.1`，自动选择空闲端口并打印本地地址�
 
 勾选接口后可预览并下载 ZIP，根目录包含客户端，`spec/` 包含接口规范，`bundle/` 包含 MCP 工程。使用附带的 MCP 配置时，以解压后的 `bundle/` 为工作目录。运行 `wire2mcp auth activate` 后，点击 **Refresh license** 即可刷新授权。
 
+点击 **Paste cURL**，粘贴 DevTools 复制的命令即可追加到当前会话。多条命令各起一行，支持反斜杠续行。解析器只处理字面量，拒绝 Shell 展开和文件引用。点击 **Export Doctor** 可在下载前体检当前选中的接口。
+
+```bash
+uv run wire2mcp inspect requests.curl --json
+uv run wire2mcp export - -o ./out < requests.curl
+uv run wire2mcp doctor ./out --json
+```
+
+`.curl` 文件与标准输入（`-`）默认离线分析，传入 `--base-url` 可指定回放目标。Doctor 会检查环境变量模板、扫描凭据，并实际启动导出的服务器，通过 stdio 发送 `initialize` 和 `tools/list`，请仅对可信工程运行。缺少 Node 24 时跳过 TypeScript。检查失败或没有可实测的服务器时退出码为 1。
+
 ### 终端工作流
 
 1. 离线查看抓包中的接口（绝不向目标发请求）：

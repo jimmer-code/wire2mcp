@@ -74,6 +74,16 @@ uv run wire2mcp studio session.mitm --base-url http://127.0.0.1:8080
 
 Studio prints its loopback URL and starts with offline analysis. **Live replay** sends the selected request, including captured credentials, to the origin supplied with `--base-url`. Writes require `--allow-mutations`. Select endpoints to preview and download a ZIP containing clients, a `spec/` directory, and an MCP project in `bundle/`. Run the included MCP configuration from the extracted `bundle/` directory. After `wire2mcp auth activate`, click **Refresh license** to unlock Pro in the running session.
 
+Choose **Paste cURL** to append DevTools requests to the session. Paste one or more shell-style commands, starting each on a new line. Studio parses literal arguments locally and rejects shell expansion and file inputs. **Export Doctor** checks the current selection before download.
+
+```bash
+uv run wire2mcp inspect requests.curl --json
+uv run wire2mcp export - -o ./out < requests.curl
+uv run wire2mcp doctor ./out --json
+```
+
+A `.curl` file or standard input (`-`) defaults to offline analysis unless you specify `--base-url`. Run Doctor on trusted exports only. It checks the environment template, scans for secrets and starts the generated servers to exchange `initialize` and `tools/list` over stdio. It skips TypeScript when Node 24 is unavailable and exits with status 1 if any check fails or no server can be tested.
+
 Open the interactive terminal UI (TUI) to browse endpoints, parameter classifications, schemas, and generated code:
 
 ```bash
@@ -108,6 +118,7 @@ Exported files in `./out`:
 | `wire2mcp verify <file> <dir>` | Run `ruff`, `pyright`, `tsc --noEmit --strict`, leak scan, and isolated live replay checks | `--base-url`, `--insecure`, `--no-live`, `--allow-mutations`, `--json` |
 | `wire2mcp capture` | Print mitmproxy CA instructions or start a local `mitmdump` JSONL capture session | `--cert-info`, `--host`, `--port`, `--out`, `--mitm`, `--insecure` |
 | `wire2mcp tui <file>` | Launch the Textual terminal workbench (`q` quit, `e` export, `1`/`2`/`3` tabs) | `--base-url`, `--insecure`, `--no-live`, `--allow-mutations` |
+| `wire2mcp doctor <exported_dir>` | Check a trusted export offline | `--json` |
 | `wire2mcp studio [file]` | Open the local browser workbench on a free port | `--host`, `--port`, `--no-open`, `--base-url`, `--no-live`, `--allow-mutations` |
 
 ## Community (MIT) vs Pro

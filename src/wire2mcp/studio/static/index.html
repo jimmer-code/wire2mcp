@@ -14,10 +14,31 @@
     <div id="capture" class="truncate"></div>
     <button id="license" class="quiet" title="Refresh license" data-icon="refresh">License</button>
     <button id="theme" class="quiet" aria-label="Toggle dark mode" title="Toggle dark mode" data-icon="moon"></button>
-    <button id="demo" class="quiet" data-icon="sample">Load demo</button>
-    <button id="import" data-icon="upload">Import<span class="wide"> capture</span></button>
-    <input id="file" type="file" accept=".har,.mitm" hidden>
+    <div class="line imports">
+      <button id="demo" class="quiet" data-icon="sample">Load demo</button>
+      <button id="paste" data-icon="clipboard" aria-haspopup="dialog" disabled>Paste cURL</button>
+      <button id="import" data-icon="upload">Import<span class="wide"> capture</span></button>
+    </div>
+    <input id="file" type="file" accept=".har,.mitm,.curl" hidden>
   </header>
+  <dialog id="curl" aria-labelledby="curlTitle">
+    <form method="dialog">
+      <div class="line">
+        <h1 id="curlTitle">Paste cURL</h1>
+        <button id="example" class="quiet" type="button" data-icon="sample">Use example</button>
+      </div>
+      <p id="curlHint">Paste one or more commands from DevTools. Each new command starts on a new line.</p>
+      <textarea id="command" aria-label="cURL commands" aria-describedby="curlHint" autofocus
+        placeholder="curl 'https://api.example.com/…'" autocomplete="off" autocapitalize="none"
+        spellcheck="false" autocorrect="off"></textarea>
+      <p id="curlError" class="bad" role="alert"></p>
+      <div class="line">
+        <span data-icon="lock" class="line">Parsed locally</span>
+        <button value="cancel" formnovalidate>Cancel</button>
+        <button id="add" value="add" class="primary" disabled>Add to session</button>
+      </div>
+    </form>
+  </dialog>
   <div id="message" role="status" hidden></div>
   <nav id="workspace" aria-label="Workspace" hidden>
     <button data-panel="endpoints" data-icon="list">Endpoints</button>
@@ -27,7 +48,7 @@
   <div id="empty" hidden>
     <div data-icon="upload"></div>
     <h1>Drop a capture here</h1>
-    <p>Inspect a HAR or mitmproxy session locally.</p>
+    <p>Open a HAR, mitmproxy or cURL file locally.</p>
     <div class="line"><button id="choose" class="primary">Choose file</button><button id="sample">Try demo</button></div>
   </div>
   <main hidden data-panel="inspect">
@@ -112,12 +133,20 @@
         </div>
         <pre id="code" tabindex="0" aria-label="Generated file"></pre>
       </div>
+      <div class="doctor">
+        <div class="line">
+          <h3>Export Doctor</h3>
+          <span id="health" role="status"></span>
+          <button id="doctor" data-icon="play" disabled>Run checks</button>
+        </div>
+        <div id="checks"></div>
+      </div>
       <div class="line bottom">
         <span id="leaks" role="status"></span>
         <button id="download" class="primary" data-icon="download" disabled>Download ZIP</button>
       </div>
     </section>
   </main>
-  <div id="drop" hidden>Drop HAR or mitmproxy file</div>
+  <div id="drop" hidden>Drop HAR, mitmproxy or cURL file</div>
 </body>
 </html>

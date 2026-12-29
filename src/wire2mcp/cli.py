@@ -13,6 +13,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from wire2mcp.analysis import analyze_flows
+from wire2mcp.doctor import doctor
 from wire2mcp.export import (
     build_mcp_bundle,
     export_bundle,
@@ -48,6 +49,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="wire2mcp",
         description="Local traffic capture to clean code and secure MCP server instrument.",
+        epilog="For Copy as cURL, use a .curl capture file or - to read stdin.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -85,6 +87,12 @@ def _build_parser() -> argparse.ArgumentParser:
     export_parser.add_argument("--fields", action="append", default=[])
     export_parser.add_argument("--prefix", default="")
     export_parser.add_argument("--verify", action="store_true")
+
+    doctor_parser = subparsers.add_parser(
+        "doctor", help="Check a trusted export offline, starting its MCP servers over stdio"
+    )
+    doctor_parser.add_argument("exported_dir", type=Path)
+    doctor_parser.add_argument("--json", action="store_true", dest="json_output")
 
     verify_parser = subparsers.add_parser(
         "verify", help="Verify an exported bundle against a live target"
@@ -396,6 +404,26 @@ def _cmd_export(args: argparse.Namespace, console: Console) -> int:
     return 0 if report.passed else 1
 
 
+def _cmd_doctor(args: argparse.Namespace, console: Console) -> int:
+    report = doctor(args.exported_dir)
+    if args.json_output:
+        _print_json(report)
+    else:
+        grade = "PASS" if report["passed"] else "FAIL"
+        if report["passed"] and any(c["status"] == "skip" for c in report["checks"]):
+            grade = "PARTIAL"
+        table = Table(title=f"Export Doctor · {grade}")
+        table.add_column("Check")
+        table.add_column("Status")
+        table.add_column("Detail")
+        colors = {"pass": "green", "fail": "red", "skip": "yellow"}
+        for check in report["checks"]:
+            status = check["status"]
+            table.add_row(check["target"], f"[{colors[status]}]{status.upper()}[/]", check["detail"])
+        console.print(table)
+    return 0 if report["passed"] else 1
+
+
 def _cmd_verify(args: argparse.Namespace, console: Console) -> int:
     _flows, specs = _analyze(args.capture_file, args)
     report = verify_exported_bundle(
@@ -675,6 +703,13 @@ def _cmd_auth(args: argparse.Namespace, console: Console) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    capture = getattr(args, "capture_file", None)
+    if (
+        capture is not None
+        and (capture.suffix.lower() == ".curl" or capture == Path("-"))
+        and not getattr(args, "base_url", None)
+    ):
+        args.no_live = True
     console = Console(width=None if sys.stdout.isatty() else 140)
     commands = {
         "inspect": _cmd_inspect,
@@ -683,6 +718,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "export-spec": _cmd_export_spec,
         "bundle": _cmd_bundle,
         "verify": _cmd_verify,
+        "doctor": _cmd_doctor,
         "capture": _cmd_capture,
         "tui": _cmd_tui,
         "studio": _cmd_studio,

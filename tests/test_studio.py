@@ -285,3 +285,23 @@ def test_live_replay_requires_cli_target_and_explicit_write_access() -> None:
                 assert report["ran_live"] and report["replay_verified"]
                 assert report["kept_atoms"] == ["x-required"]
                 assert report["dropped_atoms"] == ["x-extra"]
+
+
+def test_curl_append_is_atomic_and_revision_bound() -> None:
+    with studio() as client:
+        first = client.post(
+            "/api/curl", json={"revision": 0, "text": "curl https://example.org/orders/1"}
+        ).json()
+        assert first["endpoints"][0]["samples"] == 1
+        stale = {"revision": 0, "text": "curl https://example.org/orders/2"}
+        assert client.post("/api/curl", json=stale).status_code == 409
+        assert client.post("/api/doctor", json=stale).status_code == 409
+        invalid = {"revision": 1, "text": "curl https://example.org/orders/3\ncurl -d @private"}
+        result = client.post("/api/curl", json=invalid)
+        assert result.status_code == 400 and "private" not in result.text
+        assert client.get("/api/state").json()["endpoints"] == first["endpoints"]
+        commands = "curl https://example.org/orders/2\ncurl https://example.org/other"
+        state = client.post("/api/curl", json={"revision": 1, "text": commands}).json()
+        assert [row["samples"] for row in state["endpoints"]] == [2, 1]
+        assert state["added"][0] == first["added"][0]
+        assert state["revision"] == 2

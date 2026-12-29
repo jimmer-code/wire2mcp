@@ -24,7 +24,7 @@ CATALOG = "/api/v2/catalog/items"
 
 
 @pytest.fixture
-def studio(server: ServerPorts, tmp_path: Path):
+def studio(server: ServerPorts, tmp_path: Path, request):
     private = Ed25519PrivateKey.generate()
     env = os.environ.copy()
     env.pop("WIRE2MCP_LICENSE", None)
@@ -42,8 +42,9 @@ def studio(server: ServerPorts, tmp_path: Path):
         assert result.returncode == 0
 
     target = f"http://127.0.0.1:{server.http_port}"
+    args = [] if getattr(request, "param", None) == "offline" else ["--base-url", target]
     with subprocess.Popen(
-        ["wire2mcp", "studio", "--no-open", "--base-url", target],
+        ["wire2mcp", "studio", "--no-open", *args],
         env=env,
         stdout=subprocess.PIPE,
         text=True,
@@ -227,5 +228,97 @@ def test_studio(studio) -> None:
             find(f'#workspace [data-panel="{panel}"]').click()
             expect(find("#" + panel)).to_be_visible()
             assert page.evaluate(fits), panel
+        browser.close()
+    assert not errors
+
+
+@pytest.mark.parametrize("studio", ["offline"], indirect=True)
+def test_paste_and_doctor(studio):
+    origin, _ = studio
+    errors = []
+    command = r"""curl 'https://api.example.com/v1/orders?region=eu' \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer local-test-token' \
+  -H 'Accept-Language: en-US' \
+  -H 'Sec-Fetch-Mode: cors' \
+  -b 'session=local-test-session' \
+  --data-raw '{"sku":"linen","quantity":2,"password":"local-test-password"}' \
+  --compressed"""
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page(
+            viewport={"width": 1440, "height": 900},
+            permissions=["clipboard-read", "clipboard-write"],
+        )
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
+        page.on("request", lambda req: None if req.url.startswith(origin + "/") else errors.append(req.url))
+        find = page.locator
+
+        def inspect_view(filename=None):
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            if filename and os.getenv("WIRE2MCP_SCREENSHOTS"):
+                page.screenshot(path=Path(os.environ["WIRE2MCP_SCREENSHOTS"]) / filename)
+
+        page.goto(origin)
+        find("#paste").click()
+        find("#example").click()
+        expect(find("#command")).to_have_value(re.compile("curl .*"))
+        inspect_view("paste-light.png")
+        page.keyboard.press("Escape")
+        find("#paste").click()
+        expect(find("#command")).to_have_value("")
+        page.evaluate("command => navigator.clipboard.writeText(command)", command)
+        with page.expect_response("**/api/curl") as response:
+            find("#command").press("ControlOrMeta+v")
+        assert response.value.ok
+        expect(find("#list button")).to_have_count(1)
+        expect(find("#path")).to_have_text("/v1/orders")
+        expect(find("#download")).to_be_enabled()
+        expect(find("#rows .dropped").first).to_be_visible()
+        for key in ("AUTHORIZATION", "SESSION", "PASSWORD"):
+            expect(find("#rows")).to_contain_text("WIRE2MCP_" + key)
+        assert "local-test-" not in response.value.text() + page.content()
+        inspect_view("parsed-light.png")
+        for path in ("client.py", "client.ts", "mcp_server.py"):
+            find("#files").select_option(path)
+            expect(find("#code")).to_contain_text("WIRE2MCP_SESSION")
+
+        find("#tool").fill("create_order")
+        find("#paste").click()
+        find("#command").fill("curl https://api.example.com/v1/catalog?limit=20")
+        find("#add").click()
+        expect(find("#list button")).to_have_count(2)
+        expect(find("#included")).to_have_text("2 selected")
+        find("#list button").filter(has_text="/v1/orders").click()
+        expect(find("#tool")).to_have_value("create_order")
+        find("#theme").click()
+        with page.expect_response("**/api/doctor") as response:
+            find("#doctor").click()
+        report = response.value.json()
+        assert report["passed"], report
+        expect(find("#checks")).to_contain_text("initialize + tools/list")
+        expect(find("#checks")).to_contain_text("2 tools")
+        partial = any(check["status"] == "skip" for check in report["checks"])
+        expect(find("#health")).to_have_text("Partial" if partial else "Passed")
+        inspect_view("doctor-dark.png")
+        with page.expect_download() as download:
+            find("#download").click()
+        with ZipFile(download.value.path()) as archive:
+            assert "create_order" in archive.read("mcp_server.py").decode()
+            assert all(b"local-test-" not in archive.read(name) for name in archive.namelist())
+
+        for width in (375, 320):
+            page.set_viewport_size({"width": width, "height": 812})
+            for panel in ("endpoints", "inspect", "export"):
+                find(f'#workspace [data-panel="{panel}"]').click()
+                inspect_view("doctor-mobile.png" if width == 375 and panel == "export" else None)
+            find("#paste").click()
+            find("#example").click()
+            inspect_view()
+            page.keyboard.press("Escape")
+        find("#prefix").fill("shop_")
+        expect(find("#health")).to_be_empty()
+        expect(find("#checks")).to_be_empty()
         browser.close()
     assert not errors

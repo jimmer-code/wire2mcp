@@ -9,12 +9,16 @@ import socket
 import tempfile
 import threading
 import webbrowser
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import parse_qs
 
+from wire2mcp.analysis import is_noise_flow
+from wire2mcp.doctor import doctor
 from wire2mcp.export import SecretLeakError
+from wire2mcp.ingest import parse_curl
 from wire2mcp.license import current_license
 from wire2mcp.studio.analysis import Capture, replay_origin
 from wire2mcp.studio.artifacts import build_files, zip_bytes
@@ -32,8 +36,8 @@ _MAX_UPLOAD = 32 * 1024 * 1024
 
 
 def _load(path: Path, base_url: str | None) -> Capture:
-    if path.suffix.lower() not in (".har", ".mitm"):
-        raise ValueError("Choose a .har or .mitm capture.")
+    if path != Path("-") and path.suffix.lower() not in (".har", ".mitm", ".curl"):
+        raise ValueError("Choose a .har, .mitm or .curl capture.")
     try:
         return Capture.load(path, base_url)
     except (
@@ -80,7 +84,9 @@ class StudioServer(ThreadingHTTPServer):
         self.authority = f"{hostname}:{self.server_port}"
         self.origin = f"http://{self.authority}"
 
-    def state(self) -> dict[str, Any]:
+    def state(self, endpoints: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        if endpoints is None:
+            endpoints = self.capture.endpoints() if self.capture else []
         return {
             "name": self.name,
             "revision": self.revision,
@@ -88,19 +94,46 @@ class StudioServer(ThreadingHTTPServer):
             "live": self.live,
             "base_url": self.base_url,
             "allow_mutations": self.allow_mutations,
-            "endpoints": self.capture.endpoints() if self.capture else [],
+            "endpoints": endpoints,
         }
 
     def upload(self, name: str, data: bytes) -> None:
         suffix = Path(name).suffix.lower()
-        if suffix not in (".har", ".mitm"):
-            raise ValueError("Choose a .har or .mitm capture.")
+        if suffix not in (".har", ".mitm", ".curl"):
+            raise ValueError("Choose a .har, .mitm or .curl capture.")
         with tempfile.TemporaryDirectory(prefix="wire2mcp-capture-") as folder:
             path = Path(folder) / ("upload" + suffix)
             path.write_bytes(data)
             self.capture = _load(path, self.base_url)
         self.name = Path(name).name
         self.revision += 1
+
+    def paste(self, text: Any) -> dict[str, Any]:
+        if not isinstance(text, str):
+            raise ValueError("Paste a cURL command.")
+        incoming = [flow for flow in parse_curl(text) if not is_noise_flow(flow)]
+        if not incoming:
+            raise ValueError("No API endpoints found in the pasted commands.")
+        previous = self.capture.clusters if self.capture else ()
+        flows = [flow for cluster in previous for flow in cluster.flows]
+        added = [replace(flow, flow_id=f"curl-{i}") for i, flow in enumerate(incoming, len(flows))]
+        capture = Capture.from_flows(flows + added, self.base_url)
+        # Reclustering can change path templates and IDs. Keep settings for matching samples.
+        owner = {id(flow): c.cluster_id for c in capture.clusters for flow in c.flows}
+        remap = {c.cluster_id: owner[id(c.flows[0])] for c in previous}
+        added_ids = list(dict.fromkeys(owner[id(flow)] for flow in added))
+        if self.capture:
+            prior = {spec.endpoint_id: spec for spec in self.capture.specs}
+            specs = tuple(
+                spec if spec.endpoint_id in added_ids else prior.get(spec.endpoint_id, spec)
+                for spec in capture.specs
+            )
+            capture = replace(capture, specs=specs)
+        endpoints = capture.endpoints()
+        self.capture = capture
+        self.name = self.name or "Pasted cURL"
+        self.revision += 1
+        return self.state(endpoints) | {"added": added_ids, "remap": remap}
 
     def analyze(self, capture: Capture, options: dict[str, Any]) -> None:
         live = options.get("live")
@@ -205,6 +238,8 @@ class _Handler(BaseHTTPRequestHandler):
         path, _, query = self.path.partition("?")
         if path not in (
             "/api/demo",
+            "/api/curl",
+            "/api/doctor",
             "/api/upload",
             "/api/analyze",
             "/api/preview",
@@ -217,7 +252,8 @@ class _Handler(BaseHTTPRequestHandler):
             raise ValueError("Expected a single Content-Length.")
         limit = _MAX_UPLOAD if path == "/api/upload" else 256 * 1024
         if len(lengths[0]) > 10 or int(lengths[0]) > limit:
-            self._json({"error": "Request too large. Uploads are limited to 32 MiB."}, 413)
+            message = "Upload limit is 32 MiB." if path == "/api/upload" else "Request limit is 256 KiB."
+            self._json({"error": message}, 413)
             return
         length = int(lengths[0])
         body = self.rfile.read(length)
@@ -239,17 +275,23 @@ class _Handler(BaseHTTPRequestHandler):
                 server.revision += 1
                 return server.state()
 
-            capture = server.capture
-            if capture is None:
-                raise ValueError("Load a capture first.")
             if type(options.get("revision")) is not int or options["revision"] != server.revision:
                 self._json({"error": "Capture changed. Reload Studio and try again."}, 409)
                 return None
+            if path == "/api/curl":
+                return server.paste(options.get("text"))
+            capture = server.capture
+            if capture is None:
+                raise ValueError("Load a capture first.")
             if path == "/api/analyze":
                 server.analyze(capture, options)
                 return server.state()
 
-        files, pro = build_files(capture.specs, options)
+        with tempfile.TemporaryDirectory(prefix="wire2mcp-export-") as folder:
+            root = Path(folder)
+            files, pro = build_files(capture.specs, options, root)
+            if path == "/api/doctor":
+                return doctor(root)
         if path == "/api/download":
             return zip_bytes(files)
         return {"files": files, "leaks": 0, "pro": pro}

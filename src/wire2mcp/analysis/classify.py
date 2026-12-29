@@ -405,6 +405,7 @@ def _cookie_params(
 ) -> list[ParamSpec]:
     flows = cluster.flows
     kept = set(ablation.kept_atoms)
+    from_curl = any(flow.source == "curl" for flow in flows)
     names = _union_preserve([key for flow in flows for key, _ in flow.request.cookies])
     params: list[ParamSpec] = []
     for name in names:
@@ -414,7 +415,7 @@ def _cookie_params(
         kind: ParamKind
         if ablation.signature.is_dynamic_signature and _is_signature_name(name):
             kind = "dynamic_signature"
-        elif _is_credential_cookie(name, values):
+        elif from_curl or _is_credential_cookie(name, values):
             kind = "credential"
         elif len(set(values)) > 1:
             kind = "variable"

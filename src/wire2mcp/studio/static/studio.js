@@ -16,6 +16,7 @@ const icons = {
   tree: "M3 3h6v6H3zM15 9h6v5h-6zM15 17h6v5h-6zM6 9v10h9m-9-8h9",
   search: "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0m-2 5 6 6",
   play: "M6 4v16l14-8Z",
+  clipboard: "M9 5H5v16h14V5h-4M9 3h6v4H9zM9 12h6m-6 4h4",
   copy: "M9 9h11v12H9zM15 6V3H4v12h2",
   lock: "M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3",
   shield: "M12 2 3 6v5q0 7 9 11 9-4 9-11V6ZM8 12l3 3 5-6",
@@ -105,7 +106,7 @@ function expandPreview(expanded) {
 }
 $("#expand").onclick = () => expandPreview(!$("main").classList.contains("expanded"));
 document.addEventListener("keydown", event => {
-  if (event.key === "Escape") expandPreview(false);
+  if (event.key === "Escape" && !$("#curl").open) expandPreview(false);
 });
 for (const button of $("#workspace").children) button.onclick = () => panel(button.dataset.panel);
 
@@ -113,14 +114,25 @@ async function load(route, payload) {
   if (busy) return;
   busy = true;
   message(route === "analyze" ? "Analyzing endpoint…" : "Loading capture…");
-  for (const node of [$("#demo"), $("#import"), $("#license"), $("main"), $("#empty")]) node.inert = true;
+  for (const node of [$("#demo"), $("#import"), $("#paste"), $("#license"), $("main"), $("#empty")]) node.inert = true;
   controller?.abort();
   clearTimeout(previewTimer);
   try {
     const next = await api(route, payload);
     const reset = !state || route === "demo" || route.startsWith("upload") ||
       (route === "state" && next.revision !== state.revision);
-    if (reset) {
+    if (route === "curl") {
+      const remap = id => next.remap[id];
+      selected = new Set([...Array.from(selected, remap).filter(Boolean), ...next.added]);
+      const renamed = new Map(Array.from(names, ([id, name]) => [remap(id), name]));
+      names = new Map(next.endpoints.map(item => [item.id, renamed.get(item.id) ?? item.tool_name]));
+      active = next.endpoints.find(item => item.id === next.added.at(-1));
+      $("#search").value = "";
+      $("#diagnostics").open = false;
+      view = "diff";
+      panel("inspect");
+      $("#curl").close();
+    } else if (reset) {
       selected = new Set(next.endpoints.slice(0, 1).map(endpoint => endpoint.id));
       names = new Map(next.endpoints.map(endpoint => [endpoint.id, endpoint.tool_name]));
       $("#prefix").value = $("#search").value = "";
@@ -141,18 +153,69 @@ async function load(route, payload) {
     $("main").hidden = $("#workspace").hidden = !active;
     if (active) {
       renderList();
+      if (route === "curl") $("#list [aria-current=true]")?.scrollIntoView({block: "nearest"});
       inspect();
     }
     message();
   } catch (error) {
-    message(error.message);
+    if (route === "curl" && $("#curl").open) {
+      message();
+      $("#curlError").textContent = error.message;
+    } else {
+      message(error.message);
+    }
     if (!active) $("#empty").hidden = false;
   } finally {
     busy = false;
-    for (const node of [$("#demo"), $("#import"), $("#license"), $("main"), $("#empty")]) node.inert = false;
+    $("#paste").disabled = !state;
+    for (const node of [$("#demo"), $("#import"), $("#paste"), $("#license"), $("main"), $("#empty")]) node.inert = false;
     if (active) preview();
   }
 }
+
+const dialog = $("#curl");
+const command = $("#command");
+$("#paste").onclick = () => dialog.showModal();
+function updateCommand() {
+  $("#add").disabled = !command.value.trim();
+  $("#curlError").textContent = "";
+}
+command.oninput = event => {
+  const emptyBeforePaste = $("#add").disabled && !busy;
+  updateCommand();
+  if (emptyBeforePaste && event.inputType === "insertFromPaste" && /^\s*curl\s/.test(command.value)) {
+    $("#add").click();
+  }
+};
+$("#example").onclick = () => {
+  command.value = [
+    "curl 'https://api.example.com/v1/orders?region=eu' \\",
+    "  -H 'Content-Type: application/json' \\",
+    "  -H 'Authorization: Bearer example-token' \\",
+    "  -H 'Accept-Language: en-US' \\",
+    "  -b 'session=example-session' \\",
+    "  --data-raw '{\"sku\":\"linen\",\"quantity\":2}'",
+  ].join("\n");
+  updateCommand();
+  command.focus();
+};
+dialog.onclose = () => {
+  command.value = "";
+  updateCommand();
+};
+dialog.onsubmit = async event => {
+  if (event.submitter?.value === "cancel") return;
+  event.preventDefault();
+  $("#add").disabled = true;
+  await load("curl", {revision: state.revision, text: command.value});
+  $("#add").disabled = !command.value.trim();
+};
+command.onkeydown = event => {
+  if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+    event.preventDefault();
+    $("#add").click();
+  }
+};
 
 $("#refresh").onclick = $("#license").onclick = () => load("state");
 $("#choose").onclick = $("#import").onclick = () => $("#file").click();
@@ -196,7 +259,7 @@ function selection() {
 
 function protocol(item) {
   return ({
-    json: "JSON", graphql: "GraphQL", protobuf: "Protobuf", sse: "SSE",
+    empty: "No body", json: "JSON", graphql: "GraphQL", protobuf: "Protobuf", sse: "SSE",
     grpc: "gRPC", "grpc-web": "gRPC-Web", "grpc-web-text": "gRPC-Web-Text",
   })[item.protocol] || item.protocol;
 }
@@ -293,16 +356,16 @@ function inspect() {
   $("#tool").value = names.get(active.id);
   $("#excluded").hidden = selected.has(active.id);
   $("#meta").replaceChildren(
-    element("span", active.status || "No response", active.status >= 400 ? "bad" : "ok"),
+    element("span", active.status || "Request only", !active.status ? "" : active.status >= 400 ? "bad" : "ok"),
     element("span", protocol(active), "protocol"), samples(active),
     element("span", active.operation), element("span", active.base_url)
   );
   const result = active.ablation;
   const verified = result.ran_live && result.replay_verified;
   const dropped = result.dropped_atoms.length;
-  const total = result.total_candidates;
+  const total = result.total_candidates + active.rows.filter(row => row.location === "body").length;
   $("#reduction").textContent = total ? Math.round(100 * dropped / total) + "% noise removed" : "No candidates";
-  $("#removed").textContent = total ? total + " → " + result.kept_atoms.length + " fields" : "";
+  $("#removed").textContent = total ? total + " → " + (total - dropped) + " fields" : "";
   $("#noise").max = total || 1;
   $("#noise").value = dropped;
   $("#verification").textContent = verified ? "Verified" : result.ran_live ? "Unverified" : "Offline";
@@ -427,6 +490,9 @@ let preferredFile = "client.py";
 function preview() {
   clearTimeout(previewTimer);
   controller?.abort();
+  $("#health").replaceChildren();
+  $("#checks").replaceChildren();
+  $("#doctor").disabled = true;
   const options = exportOptions();
   const gated = !state.pro && (selected.size > 2 || options.full_spec);
   $("#spec").textContent = options.full_spec ? "All selected" : "First endpoint";
@@ -468,7 +534,7 @@ function preview() {
       const passed = result.leaks === 0;
       $("#leaks").replaceChildren(icon("shield"), passed ? "Secret Leak Gate · 0 leaks" : "Secret Leak Gate failed");
       $("#leaks").className = passed ? "ok" : "bad";
-      $("#download").disabled = !passed;
+      $("#doctor").disabled = $("#download").disabled = !passed;
     } catch (error) {
       if (!signal.aborted) {
         $("#code").textContent = error.message;
@@ -497,6 +563,36 @@ $("#copy").onclick = async () => {
     setTimeout(() => $("#copy").replaceChildren(icon("copy")), 1300);
   } catch {
     message("Clipboard unavailable. Select the code and copy it manually.");
+  }
+};
+$("#doctor").onclick = async () => {
+  const {signal} = controller;
+  const health = $("#health");
+  const checks = $("#checks");
+  $("#doctor").disabled = true;
+  checks.replaceChildren();
+  health.className = "";
+  health.textContent = "Checking…";
+  try {
+    const result = await api("doctor", exportOptions(), signal);
+    if (signal.aborted) return;
+    const skipped = result.checks.some(check => check.status === "skip");
+    health.className = !result.passed ? "bad" : skipped ? "warn" : "ok";
+    health.textContent = !result.passed ? "Failed" : skipped ? "Partial" : "Passed";
+    for (const {target, status, detail} of result.checks) {
+      const row = element("div", "", "line");
+      row.append(element("span", target), element("span", detail,
+        status === "fail" ? "bad" : status === "skip" ? "warn" : ""));
+      checks.append(row);
+    }
+  } catch (error) {
+    if (!signal.aborted) {
+      health.className = "bad";
+      health.textContent = "Failed";
+      checks.textContent = error.message;
+    }
+  } finally {
+    if (!signal.aborted) $("#doctor").disabled = false;
   }
 };
 $("#download").onclick = async () => {

@@ -28,6 +28,7 @@ from wire2mcp.ingest import load_flows
 from wire2mcp.ingest._util import parse_cookie_header
 from wire2mcp.ir import (
     BodyPayload,
+    CanonicalFlow,
     CanonicalRequest,
     EndpointCluster,
     EndpointSpec,
@@ -96,7 +97,11 @@ class Capture:
 
     @classmethod
     def load(cls, path: Path, base_url: str | None = None) -> Capture:
-        clusters = cluster_flows(load_flows(path))
+        return cls.from_flows(load_flows(path), base_url)
+
+    @classmethod
+    def from_flows(cls, flows: list[CanonicalFlow], base_url: str | None) -> Capture:
+        clusters = cluster_flows(flows)
         if not clusters:
             raise ValueError("Capture contains no API endpoints")
         specs = analyze_clusters(clusters, live_ablate=False, base_url_override=base_url)
@@ -272,6 +277,13 @@ class _View:
                     for _, cookie in parse_cookie_header(value):
                         self._remember(cookie, True)
             for location, name, value in _atoms(req):
+                # A standard MIME type can look like a high-entropy credential.
+                if (
+                    location == "header"
+                    and name in {"accept", "content-type"}
+                    and re.fullmatch(r"(application|text)/[a-z.+-]+", value, re.I)
+                ):
+                    continue
                 self._remember(
                     value,
                     location == "cookie" or (location, name) in confidential or _sensitive(name),
@@ -382,6 +394,15 @@ class _View:
                     else self.text(value),
                     "env": binding.env_var if binding and self.text(name) == name else None,
                     "dropped": name in dropped,
+                }
+        for (location, name), binding in bindings.items():
+            if location == "body" and (location, name) not in rows:
+                rows[location, name] = {
+                    "name": self.text(name),
+                    "location": location,
+                    "value": _MASK,
+                    "env": binding.env_var if self.text(name) == name else None,
+                    "dropped": False,
                 }
         rep = cluster.flows[0]
         path = "/".join(self.text(segment) for segment in spec.path_template.split("/"))

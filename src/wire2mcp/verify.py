@@ -606,11 +606,8 @@ def _mcp_server_command(server_path: Path) -> list[str]:
     return [_binary("node"), str(server_path)]
 
 
-def _mcp_payload(
-    effective_names: Sequence[str],
-    args_by_name: Mapping[str, Mapping[str, Any]],
-) -> tuple[str, dict[int, str]]:
-    lines: list[dict[str, Any]] = [
+def mcp_handshake() -> list[dict[str, Any]]:
+    return [
         {
             "jsonrpc": "2.0",
             "id": 1,
@@ -624,6 +621,13 @@ def _mcp_payload(
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
     ]
+
+
+def _mcp_payload(
+    effective_names: Sequence[str],
+    args_by_name: Mapping[str, Mapping[str, Any]],
+) -> tuple[str, dict[int, str]]:
+    lines = mcp_handshake()
     id_to_tool: dict[int, str] = {}
     next_id = 3
     for name in effective_names:
