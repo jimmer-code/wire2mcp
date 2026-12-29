@@ -12,5 +12,8 @@
     "test": "node --test test/store.test.ts",
     "check": "tsc --noEmit",
     "keygen": "node scripts/keygen.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5"
   }
 }

@@ -1,355 +1,965 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>wire2mcp Pro — captured traffic to verified clients and MCP servers</title>
-<meta name="description" content="wire2mcp turns captured HTTP, HTTP/2, Protobuf, gRPC-Web, GraphQL and SSE traffic into minimal, verified Python, TypeScript, curl and MCP servers. Pro adds deployable multi-endpoint MCP bundles and OpenAPI / Postman / pytest spec export.">
-<meta name="color-scheme" content="dark">
-<meta name="theme-color" content="#0c0d0b">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230c0d0b'/%3E%3Cpath d='M5 11h8M5 16h14M5 21h5' stroke='%235a5d52' stroke-width='2.4' stroke-linecap='round'/%3E%3Cpath d='M19 11l8 5-8 5' fill='none' stroke='%23c8f53c' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<meta name="description" content="wire2mcp turns captured HTTP, HTTP/2, Protobuf, gRPC-Web, GraphQL and SSE traffic into minimal, verified Python, TypeScript, curl and MCP servers. MIT core; Pro adds deployable multi-endpoint MCP bundles and OpenAPI / Postman / pytest spec export with an offline Ed25519 license.">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f4f6f5" id="meta-theme-color">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2308090a'/%3E%3Cpath d='M5 11h8M5 16h14M5 21h5' stroke='%236c737c' stroke-width='2.2' stroke-linecap='round'/%3E%3Cpath d='M19 11l8 5-8 5' fill='none' stroke='%23c6f24a' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<script>
+(() => {
+  // Apply the saved theme (strict light default, never system dark) before first paint.
+  try {
+    document.documentElement.dataset.theme = localStorage.getItem("wire2mcp.theme") === "dark" ? "dark" : "light";
+  } catch {
+    document.documentElement.dataset.theme = "light";
+  }
+})();
+</script>
+<script>
+(() => {
+  // Resolve the mount prefix so self-hosted fonts work with or without a trailing slash.
+  let base = location.pathname;
+  if (/\/[^/]*\.html?$/i.test(base)) base = base.replace(/[^/]*$/, "");
+  if (!base.endsWith("/")) base += "/";
+  const faces = [
+    ["Archivo", "400 700", "archivo", "U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF"],
+    ["Archivo", "400 700", "archivo", "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD"],
+    ["JetBrains Mono", "400 600", "jetbrains-mono", "U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF"],
+    ["JetBrains Mono", "400 600", "jetbrains-mono", "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD"]
+  ];
+  const css = faces.map(([family, weight, file, range], i) => {
+    const subset = i % 2 === 0 ? "latin-ext" : "latin";
+    return `@font-face{font-family:"${family}";font-style:normal;font-weight:${weight};font-display:swap;src:url("${base}fonts/${file}-${subset}.woff2") format("woff2");unicode-range:${range};}`;
+  }).join("");
+  const style = document.createElement("style");
+  style.textContent = css;
+  document.head.append(style);
+})();
+</script>
 <style>
+/* Light is the strict default; dark tokens live under html[data-theme="dark"]. */
 :root {
-  --bg: #0c0d0b;
-  --bg-2: #121410;
-  --panel: #161813;
-  --line: #262921;
-  --line-2: #33372c;
-  --ink: #ecebe4;
-  --ink-2: #b4b3a8;
-  --ink-3: #7d7f73;
-  --acid: #c8f53c;
-  --acid-dim: #c8f53c22;
-  --rust: #ff7b4a;
-  --sky: #7cc8ff;
-  --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", Menlo, Consolas, monospace;
-  --sans: ui-sans-serif, -apple-system, "Segoe UI", "Inter", system-ui, sans-serif;
-  --radius: 10px;
-  --wrap: 1160px;
+  color-scheme: light;
+  --bg: #f4f6f5;
+  --bg-2: #ecf1ee;
+  --panel: #ffffff;
+  --panel-2: #f1f5f3;
+  --line: #d6deda;
+  --line-2: #7b8f86;
+  --ink: #0f1518;
+  --ink-2: #33434c;
+  --ink-3: #566671;
+  --signal: #0a6b3c;
+  --signal-ink: #ffffff;
+  --signal-dim: #e0f1e7;
+  --signal-hover: #075a31;
+  --rust: #a83a12;
+  --sky: #0b5a86;
+  --amber: #875800;
+  --code-s: #7a4a00;
+  --wash-1: rgba(12, 26, 19, .05);
+  --wash-2: rgba(10, 107, 60, .08);
+  --row-hover: rgba(10, 107, 60, .045);
+  --probe-bg: rgba(135, 88, 0, .08);
+  --col-indie-bg: #f2f8f4;
+  --col-indie-head: #e3f2e9;
+  --featured-bg: #edf7f1;
+  --success-bg: #edf7f1;
+  --backdrop: rgba(9, 17, 13, .48);
+  --dialog-shadow: 0 24px 64px rgba(10, 22, 16, .18);
+  --mono: "JetBrains Mono", ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  --sans: "Archivo", ui-sans-serif, -apple-system, "Segoe UI", system-ui, sans-serif;
+  --radius: 12px;
+  --radius-sm: 8px;
+  --wrap: 1180px;
+  --gutter: clamp(20px, 4vw, 32px);
+  --nav-h: 58px;
+  --ease: cubic-bezier(.2, .7, .2, 1);
+}
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #08090a;
+  --bg-2: #0d0f11;
+  --panel: #111316;
+  --panel-2: #15181c;
+  --line: #1e2227;
+  --line-2: #2a2f36;
+  --ink: #f3f2ed;
+  --ink-2: #bcc1c7;
+  --ink-3: #8f959d;
+  --signal: #c6f24a;
+  --signal-ink: #0b0e07;
+  --signal-dim: #c6f24a1c;
+  --signal-hover: #d6ff66;
+  --rust: #ff8a63;
+  --sky: #86c7f2;
+  --amber: #f5c56b;
+  --code-s: #e9c787;
+  --wash-1: #ffffff0a;
+  --wash-2: #ffffff08;
+  --row-hover: #ffffff05;
+  --probe-bg: #ffffff0c;
+  --col-indie-bg: #c6f24a09;
+  --col-indie-head: #12160c;
+  --featured-bg: #11150c;
+  --success-bg: #0e1209;
+  --backdrop: #050607d9;
+  --dialog-shadow: 0 24px 64px rgba(0, 0, 0, .5);
 }
 *, *::before, *::after { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; scroll-behavior: smooth; }
+[hidden] { display: none !important; }
+html {
+  -webkit-text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+  scroll-behavior: smooth;
+  scroll-padding-top: calc(var(--nav-h) + 18px + env(safe-area-inset-top, 0px));
+  background: var(--bg);
+}
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
 body {
   margin: 0;
   background: var(--bg);
   color: var(--ink);
-  font: 16px/1.6 var(--sans);
+  font: 400 16px/1.6 var(--sans);
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
-}
-body::before {
-  content: "";
-  position: fixed; inset: 0;
-  pointer-events: none;
-  background-image:
-    linear-gradient(var(--line) 1px, transparent 1px),
-    linear-gradient(90deg, var(--line) 1px, transparent 1px);
-  background-size: 56px 56px;
-  mask-image: radial-gradient(ellipse 80% 55% at 70% 0%, #000 0%, transparent 70%);
-  opacity: .45;
-  z-index: -1;
+  overflow-wrap: break-word;
 }
 a { color: inherit; }
 code, kbd, pre, .mono { font-family: var(--mono); }
-::selection { background: var(--acid); color: var(--bg); }
-:focus-visible { outline: 2px solid var(--acid); outline-offset: 3px; border-radius: 4px; }
-.wrap { width: min(var(--wrap), 100% - 40px); margin-inline: auto; }
+::selection { background: var(--signal); color: var(--signal-ink); }
+:focus-visible { outline: 2px solid var(--signal); outline-offset: 3px; border-radius: 4px; }
+:where(a, code) { overflow-wrap: anywhere; }
+h1, h2, h3 { text-wrap: balance; }
+p { text-wrap: pretty; }
+.wrap { width: min(var(--wrap), 100% - (var(--gutter) * 2)); margin-inline: auto; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+/* ---------- shared controls ---------- */
+.btn {
+  appearance: none;
+  min-height: 44px;
+  padding: 0 18px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font: 600 14.5px/1 var(--sans);
+  letter-spacing: -.006em;
+  text-decoration: none;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: background-color .16s ease, border-color .16s ease, color .16s ease, transform .12s ease;
+}
+.btn:active { transform: translateY(1px); }
+.btn-primary { background: var(--signal); color: var(--signal-ink); }
+.btn-ghost { background: transparent; border-color: var(--line-2); color: var(--ink); }
+.btn[disabled] { opacity: .45; cursor: not-allowed; transform: none; }
+.btn svg { flex: none; }
+.btn-sm { min-height: 36px; padding: 0 14px; font-size: 13.5px; }
+@media (pointer: coarse) { .btn-sm { min-height: 44px; } }
+.copy {
+  flex: none;
+  appearance: none;
+  cursor: pointer;
+  border: 1px solid var(--line-2);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font: 500 11px/1 var(--mono);
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: color .15s ease, border-color .15s ease, background-color .15s ease, transform .1s ease;
+}
+.copy:active { transform: scale(.97); }
+.copy.done { color: var(--signal); border-color: var(--signal); }
+@media (pointer: coarse) { .copy { min-height: 44px; } }
+@media (hover: hover) and (pointer: fine) {
+  .btn-primary:hover { background: var(--signal-hover); }
+  .btn-ghost:hover { border-color: var(--ink-3); background: var(--panel); }
+  .btn:hover .arrow { transform: translateX(3px); }
+  .copy:hover { color: var(--ink); border-color: var(--ink-3); }
+}
+.arrow { transition: transform .18s var(--ease); }
+
+/* inline prose code */
+code {
+  font-size: .88em;
+  color: var(--ink);
+  background: var(--wash-1);
+  border: 1px solid var(--line);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+.install code, .cmd code, .token-box code, pre code, .code code, .dlg-fine code { background: none; border: 0; padding: 0; font-size: inherit; }
 
 /* ---------- nav ---------- */
 .nav {
-  position: sticky; top: 0; z-index: 20;
-  backdrop-filter: blur(12px) saturate(1.2);
-  -webkit-backdrop-filter: blur(12px) saturate(1.2);
-  background: color-mix(in srgb, var(--bg) 78%, transparent);
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+  background: var(--bg);
   border-bottom: 1px solid var(--line);
 }
-.nav .wrap { display: flex; align-items: center; gap: 28px; height: 60px; }
-.brand { display: inline-flex; align-items: center; gap: 10px; text-decoration: none; font: 600 15px/1 var(--mono); letter-spacing: -.01em; }
-.brand svg { flex: none; }
-.brand .pro { font: 600 10px/1 var(--mono); letter-spacing: .12em; padding: 4px 6px; border-radius: 4px; background: var(--acid); color: var(--bg); }
-.nav-links { display: flex; gap: 22px; margin-left: auto; font-size: 14px; color: var(--ink-2); }
-.nav-links a { text-decoration: none; }
-.nav-links a:hover { color: var(--ink); }
-.nav .btn { padding: 8px 14px; font-size: 13px; }
-@media (max-width: 760px) { .nav-links { display: none; } .nav .btn { margin-left: auto; } }
-
-/* ---------- buttons ---------- */
-.btn {
-  appearance: none; border: 1px solid transparent; cursor: pointer;
-  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
-  padding: 12px 20px; border-radius: 8px;
-  font: 600 14px/1 var(--sans); text-decoration: none; letter-spacing: -.005em;
-  transition: transform .15s ease, background-color .15s ease, border-color .15s ease, color .15s ease;
+.nav .wrap { display: flex; align-items: center; gap: 26px; height: var(--nav-h); }
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  text-decoration: none;
+  font: 650 16px/1 var(--sans);
+  letter-spacing: -.02em;
+  min-height: 44px;
 }
-.btn:active { transform: translateY(1px); }
-.btn-acid { background: var(--acid); color: #10120c; }
-.btn-acid:hover { background: #d8ff58; }
-.btn-ghost { background: transparent; border-color: var(--line-2); color: var(--ink); }
-.btn-ghost:hover { border-color: var(--ink-3); background: var(--bg-2); }
-.btn[disabled] { opacity: .45; cursor: not-allowed; transform: none; }
-.btn .arrow { transition: transform .2s ease; }
-.btn:hover .arrow { transform: translateX(3px); }
+.brand svg { flex: none; }
+.brand .pro {
+  font: 600 11px/1 var(--mono);
+  letter-spacing: .12em;
+  padding: 3px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--signal);
+  color: var(--signal);
+}
+.nav-links { display: flex; align-items: center; gap: 22px; margin-left: auto; font-size: 13.5px; font-weight: 500; color: var(--ink-2); }
+.nav-links a { text-decoration: none; padding: 12px 0; }
+@media (hover: hover) and (pointer: fine) { .nav-links a:hover { color: var(--ink); } }
+.nav .btn { flex: none; }
+.nav-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+.theme-toggle {
+  appearance: none;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-2);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  touch-action: manipulation;
+  transition: background-color .16s ease, border-color .16s ease, color .16s ease, transform .12s ease;
+}
+.theme-toggle:active { transform: translateY(1px); }
+.theme-toggle .ico-moon { display: none; }
+html[data-theme="dark"] .theme-toggle .ico-sun { display: none; }
+html[data-theme="dark"] .theme-toggle .ico-moon { display: block; }
+@media (pointer: coarse) { .theme-toggle { width: 44px; height: 44px; } }
+@media (hover: hover) and (pointer: fine) {
+  .theme-toggle:hover { color: var(--ink); border-color: var(--ink-3); background: var(--panel); }
+}
+@media (max-width: 880px) {
+  .nav-links { display: none; }
+  .nav-actions { margin-left: auto; }
+}
+@media (max-width: 400px) {
+  .nav .wrap { gap: 10px; }
+  .brand { gap: 8px; font-size: 15px; }
+}
 
 /* ---------- hero ---------- */
-.hero { padding: 88px 0 72px; }
-.hero .wrap { display: grid; grid-template-columns: 1.02fr 1fr; gap: 56px; align-items: center; }
-.hero .wrap > * { min-width: 0; }
-@media (max-width: 980px) { .hero .wrap { grid-template-columns: minmax(0, 1fr); gap: 44px; } .hero { padding-top: 56px; } }
-.eyebrow { display: inline-flex; align-items: center; gap: 10px; font: 500 12px/1 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--ink-3); }
-.eyebrow .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--acid); box-shadow: 0 0 0 4px var(--acid-dim); }
+.hero { padding: clamp(46px, 6.5vw, 84px) 0 clamp(52px, 6.5vw, 80px); }
+.hero-grid { display: grid; grid-template-columns: minmax(0, 1.04fr) minmax(0, .96fr); gap: clamp(32px, 5vw, 60px); align-items: center; }
+.hero-grid > * { min-width: 0; }
+@media (max-width: 1020px) {
+  .hero-grid { grid-template-columns: minmax(0, 1fr); }
+}
 h1 {
-  margin: 22px 0 20px;
-  font: 700 clamp(40px, 5.6vw, 66px)/1.0 var(--sans);
+  margin: 0 0 22px;
+  font: 650 clamp(2.55rem, 5.4vw, 4.6rem)/0.98 var(--sans);
   letter-spacing: -.035em;
-  text-wrap: balance;
 }
-h1 .strike { color: var(--ink-3); text-decoration: line-through; text-decoration-color: var(--rust); text-decoration-thickness: 3px; }
-h1 .acid { color: var(--acid); }
-.lede { margin: 0 0 32px; max-width: 34em; font-size: 18px; color: var(--ink-2); text-wrap: pretty; }
-.lede code { color: var(--ink); font-size: .9em; }
-.cta-row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
-.install {
-  margin-top: 28px; display: flex; align-items: center; gap: 12px;
-  max-width: 100%; padding: 10px 10px 10px 16px; border-radius: 8px;
-  border: 1px dashed var(--line-2); background: var(--bg-2);
-  font: 13px/1.4 var(--mono); color: var(--ink-2);
-}
-.install code { overflow-x: auto; white-space: nowrap; scrollbar-width: none; }
-.install code::-webkit-scrollbar { display: none; }
-.install .prompt { color: var(--acid); user-select: none; }
-.copy {
-  flex: none; margin-left: auto; appearance: none; cursor: pointer;
-  border: 1px solid var(--line-2); background: var(--panel); color: var(--ink-2);
-  font: 500 11px/1 var(--mono); padding: 7px 9px; border-radius: 6px; letter-spacing: .04em;
-}
-.copy:hover { color: var(--ink); border-color: var(--ink-3); }
-.copy.done { color: var(--acid); border-color: var(--acid); }
-
-/* ---------- ablation terminal ---------- */
-.term {
-  position: relative;
-  border: 1px solid var(--line-2); border-radius: 14px;
-  background: linear-gradient(180deg, #151712, #10110e);
-  box-shadow: 0 40px 80px -40px #000, 0 0 0 1px #00000040 inset;
+h1 .dim { color: var(--ink-3); }
+.lede { margin: 0 0 28px; max-width: 35em; font-size: 17px; line-height: 1.62; color: var(--ink-2); }
+.lede strong { color: var(--ink); font-weight: 600; }
+.cta-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.quickstart {
+  margin-top: 26px;
+  max-width: 600px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg-2);
   overflow: hidden;
 }
-.term-bar { display: flex; align-items: center; gap: 8px; padding: 12px 14px; border-bottom: 1px solid var(--line); font: 12px/1 var(--mono); color: var(--ink-3); }
-.term-bar i { width: 10px; height: 10px; border-radius: 50%; background: var(--line-2); }
-.term-bar span { margin-left: 8px; }
-.term-bar .live { margin-left: auto; display: inline-flex; gap: 6px; align-items: center; color: var(--acid); }
-.term-bar .live::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; animation: pulse 1.4s ease-in-out infinite; }
-@keyframes pulse { 50% { opacity: .25; } }
-.term-body { padding: 18px 18px 6px; font: 12.5px/1.75 var(--mono); }
-.req-line { color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.req-line .m { color: var(--acid); font-weight: 600; }
-.hdrs { list-style: none; margin: 8px 0 0; padding: 0; }
+.quickstart-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--line);
+  font: 500 12px/1.2 var(--mono);
+  color: var(--ink-3);
+}
+.nw { white-space: nowrap; }
+@media (max-width: 360px) { .install code .nw { white-space: normal; } }
+.install {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 10px 10px 14px;
+  min-width: 0;
+}
+.install code {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: normal;
+  font: 12.5px/1.55 var(--mono);
+  color: var(--ink-2);
+}
+@media (max-width: 360px) { .install code { overflow-wrap: anywhere; } }
+.install .prompt { color: var(--signal); user-select: none; -webkit-user-select: none; align-self: flex-start; line-height: 1.55; }
+@media (max-width: 520px) {
+  .install { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; align-items: center; }
+  .install .prompt { grid-column: 1; grid-row: 1; align-self: center; }
+  .install .copy { grid-column: 2; grid-row: 1; }
+  .install code { grid-column: 1 / -1; grid-row: 2; font-size: 12px; }
+}
+
+/* ---------- ablation bench ---------- */
+.bench {
+  margin: 0;
+  position: relative;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  background: var(--panel);
+  overflow: hidden;
+  min-width: 0;
+}
+.bench-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+  font: 500 11.5px/1.3 var(--mono);
+  color: var(--ink-3);
+  min-width: 0;
+}
+.bench-top .path { color: var(--ink-2); min-width: 0; }
+.bench-top .state {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  color: var(--signal);
+  text-transform: lowercase;
+}
+.bench-top .state::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.bench-req {
+  padding: 14px 16px 12px;
+  border-bottom: 1px solid var(--line);
+  min-width: 0;
+}
+.bench-req .line { display: flex; align-items: baseline; gap: 9px; font: 500 12.5px/1.5 var(--mono); min-width: 0; }
+.bench-req .m { color: var(--signal); flex: none; }
+.bench-req .url { color: var(--ink); min-width: 0; overflow-wrap: anywhere; }
+.bench-req .note { margin-top: 4px; font: 400 12px/1.4 var(--mono); color: var(--ink-3); }
+.hdrs {
+  list-style: none;
+  margin: 0;
+  padding: 8px 10px;
+  display: grid;
+  gap: 1px;
+}
 .hdrs li {
-  position: relative; display: flex; gap: 8px; padding: 0 6px; margin: 0 -6px; border-radius: 4px;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  transition: opacity .35s ease, color .35s ease, background-color .35s ease;
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1.05fr) minmax(0, .95fr) 46px;
+  gap: 8px;
+  align-items: baseline;
+  padding: 3px 6px;
+  border-radius: 4px;
+  font: 400 11.5px/1.55 var(--mono);
+  transition: opacity .28s ease, background-color .28s ease, color .28s ease;
 }
-.hdrs .k { color: var(--sky); flex: none; }
-.hdrs .v { color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; }
-.hdrs li.probe { background: #ffffff0d; }
-.hdrs li.cut { opacity: .28; }
-.hdrs li.cut .k, .hdrs li.cut .v { color: var(--ink-3); text-decoration: line-through; text-decoration-color: var(--rust); }
-.hdrs li.keep { background: var(--acid-dim); }
-.hdrs li.keep .k { color: var(--acid); }
+.hdrs .idx { color: var(--ink-3); font-size: 10.5px; }
+.hdrs .k { color: var(--sky); white-space: nowrap; }
+.hdrs .v { color: var(--ink-2); overflow-wrap: anywhere; }
+.hdrs .st { font-size: 10px; letter-spacing: .06em; text-align: right; color: var(--ink-3); text-transform: uppercase; }
+@media (max-width: 600px) {
+  .hdrs li { grid-template-columns: 24px minmax(0, 1fr) 46px; }
+  .hdrs .st { grid-column: 3; grid-row: 1; }
+  .hdrs .v { grid-column: 2 / 4; grid-row: 2; }
+}
+.hdrs li.probe { background: var(--probe-bg); }
+.hdrs li.probe .st { color: var(--amber); }
+.hdrs li.cut .k, .hdrs li.cut .v { text-decoration: line-through; text-decoration-color: var(--rust); color: var(--ink-3); }
+.hdrs li.cut .st { color: var(--rust); }
+.hdrs li.keep { background: var(--signal-dim); }
+.hdrs li.keep .k { color: var(--signal); }
 .hdrs li.keep .v { color: var(--ink); }
-.term-foot {
-  display: grid; grid-template-columns: repeat(3, 1fr); border-top: 1px solid var(--line); margin-top: 14px;
-  font: 11px/1.3 var(--mono); color: var(--ink-3); text-transform: uppercase; letter-spacing: .06em;
+.hdrs li.keep .st { color: var(--signal); }
+.bench-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+  padding: 11px 16px;
+  border-top: 1px solid var(--line);
+  background: var(--bg-2);
+  font: 500 12px/1.4 var(--mono);
+  color: var(--ink-3);
 }
-.term-foot div { padding: 12px 16px; }
-.term-foot div + div { border-left: 1px solid var(--line); }
-.term-foot b { display: block; margin-top: 4px; font: 600 20px/1 var(--mono); color: var(--ink); letter-spacing: -.02em; text-transform: none; font-variant-numeric: tabular-nums; }
-.term-foot b.acid { color: var(--acid); }
+.bench-foot b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+.bench-foot b.sig { color: var(--signal); }
+.bench-foot .out { margin-left: auto; color: var(--ink-3); }
 
 /* ---------- sections ---------- */
-section { padding: 96px 0; border-top: 1px solid var(--line); }
-.sec-head { display: grid; grid-template-columns: 220px 1fr; gap: 32px; margin-bottom: 52px; }
-@media (max-width: 820px) { .sec-head { grid-template-columns: 1fr; gap: 12px; } section { padding: 72px 0; } }
-.sec-num { font: 500 12px/1.9 var(--mono); color: var(--ink-3); letter-spacing: .08em; text-transform: uppercase; }
-.sec-num b { color: var(--acid); font-weight: 500; }
-h2 { margin: 0 0 14px; font: 700 clamp(30px, 3.6vw, 44px)/1.05 var(--sans); letter-spacing: -.03em; text-wrap: balance; }
-.sec-head p { margin: 0; max-width: 40em; color: var(--ink-2); font-size: 17px; text-wrap: pretty; }
+section { padding: clamp(58px, 8vw, 92px) 0; border-top: 1px solid var(--line); }
+.sec-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, .95fr);
+  gap: 16px clamp(28px, 5vw, 64px);
+  align-items: end;
+  margin-bottom: clamp(28px, 4vw, 42px);
+}
+.sec-head > * { min-width: 0; }
+.sec-head h2 { margin: 0; max-width: 15ch; }
+.sec-head p { margin: 0; max-width: 46ch; justify-self: end; color: var(--ink-2); font-size: 16px; }
+@media (max-width: 820px) {
+  .sec-head { grid-template-columns: minmax(0, 1fr); align-items: start; }
+  .sec-head p { justify-self: start; }
+}
+h2 {
+  font: 650 clamp(2rem, 3.7vw, 3.15rem)/1.03 var(--sans);
+  letter-spacing: -.03em;
+}
 
 /* pipeline */
-.pipe { display: grid; grid-template-columns: repeat(6, 1fr); gap: 0; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; counter-reset: step; }
-@media (max-width: 980px) { .pipe { grid-template-columns: repeat(2, 1fr); } }
-@media (max-width: 520px) { .pipe { grid-template-columns: 1fr; } }
-.pipe li { list-style: none; padding: 22px 20px 24px; background: var(--bg-2); border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); counter-increment: step; margin: 0 -1px -1px 0; }
-.pipe li::before { content: "0" counter(step); display: block; font: 500 11px/1 var(--mono); color: var(--acid); margin-bottom: 16px; letter-spacing: .08em; }
-.pipe h3 { margin: 0 0 8px; font: 600 15px/1.25 var(--sans); letter-spacing: -.01em; }
-.pipe p { margin: 0; font-size: 13.5px; line-height: 1.55; color: var(--ink-3); }
-.pipe-wrap { padding: 0; margin: 0; }
+.pipeline {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--line);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.pipeline li { background: var(--bg-2); padding: 20px 18px 22px; min-width: 0; }
+.step-no { font: 500 11px/1 var(--mono); color: var(--signal); letter-spacing: .06em; }
+.pipeline h3 { margin: 14px 0 7px; font: 600 16px/1.25 var(--sans); letter-spacing: -.015em; }
+.pipeline p { margin: 0; font-size: 13.5px; line-height: 1.55; color: var(--ink-3); }
+@media (max-width: 1020px) { .pipeline { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 600px) { .pipeline { grid-template-columns: minmax(0, 1fr); } }
 
-/* protocol chips */
-.protos { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 28px; }
-.chip { font: 500 12px/1 var(--mono); padding: 8px 11px; border: 1px solid var(--line-2); border-radius: 999px; color: var(--ink-2); background: var(--bg-2); }
+.proto-bar {
+  margin-top: 14px;
+  display: flex;
+  align-items: flex-start;
+  gap: 18px;
+  padding: 15px 18px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg-2);
+}
+.proto-bar h3 { margin: 0; flex: none; font: 600 13px/1.75 var(--sans); color: var(--ink); }
+.protos { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.chip {
+  font: 500 11.5px/1.3 var(--mono);
+  padding: 5px 8px;
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  color: var(--ink-2);
+  background: var(--bg);
+}
+@media (max-width: 640px) { .proto-bar { flex-direction: column; gap: 10px; } }
+
+/* free vs pro comparison */
+.cmp-frame {
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  overflow: hidden;
+  background: var(--panel);
+}
+.cmp { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.cmp col.c-feat { width: 32%; }
+.cmp th, .cmp td {
+  padding: 13px 16px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--line);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+.cmp thead th {
+  background: var(--bg-2);
+  border-bottom-color: var(--line-2);
+  font: 600 14px/1.3 var(--sans);
+  color: var(--ink);
+  vertical-align: bottom;
+}
+.cmp thead th .meta { display: block; margin-top: 4px; font: 500 11.5px/1.4 var(--mono); color: var(--ink-3); }
+.cmp thead th .pop {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--signal);
+  color: var(--signal-ink);
+  font: 600 11px/1.5 var(--mono);
+  letter-spacing: .05em;
+  text-transform: uppercase;
+  vertical-align: 1px;
+}
+.cmp tbody th { font-weight: 500; color: var(--ink); }
+.cmp td { color: var(--ink-2); }
+.cmp .col-indie { background: var(--col-indie-bg); }
+.cmp thead .col-indie { background: var(--col-indie-head); }
+.cmp tbody tr:last-child th, .cmp tbody tr:last-child td { border-bottom: 0; }
+.cmp .yes { display: inline-flex; align-items: center; gap: 7px; color: var(--ink); }
+.cmp .yes svg { color: var(--signal); flex: none; }
+.cmp .dash { color: var(--ink-3); }
+.cmp .sub { display: block; margin-top: 2px; font-size: 12.5px; color: var(--ink-3); }
+.cmp tbody tr.price-row th, .cmp tbody tr.price-row td { background: var(--bg-2); font-weight: 600; color: var(--ink); }
+@media (hover: hover) and (pointer: fine) {
+  .cmp tbody tr:hover th, .cmp tbody tr:hover td { background: var(--row-hover); }
+  .cmp tbody tr.price-row:hover th, .cmp tbody tr.price-row:hover td { background: var(--bg-2); }
+}
+@media (max-width: 760px) {
+  .cmp, .cmp tbody, .cmp tr, .cmp th, .cmp td { display: block; }
+  .cmp colgroup, .cmp thead { display: none; }
+  .cmp tr { padding: 16px 16px 12px; border-bottom: 1px solid var(--line); }
+  .cmp tbody tr:last-child { border-bottom: 0; }
+  .cmp tbody th { padding: 0 0 10px; border: 0; font-size: 15px; font-weight: 600; }
+  .cmp td { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 8px 10px; padding: 6px 0; border: 0; background: transparent !important; }
+  .cmp td::before { content: attr(data-label); font: 500 11.5px/1.55 var(--mono); color: var(--ink-3); }
+  .cmp tbody tr.price-row { background: var(--bg-2); }
+}
 
 /* outputs */
-.outputs { display: grid; grid-template-columns: 300px 1fr; gap: 0; border: 1px solid var(--line-2); border-radius: 14px; overflow: hidden; background: var(--panel); }
-@media (max-width: 860px) { .outputs { grid-template-columns: 1fr; } }
-.tabs { display: flex; flex-direction: column; border-right: 1px solid var(--line); padding: 10px; gap: 2px; background: var(--bg-2); }
-@media (max-width: 860px) { .tabs { flex-direction: row; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--line); } }
-.tab {
-  appearance: none; border: 0; background: transparent; color: var(--ink-2); cursor: pointer; text-align: left;
-  padding: 12px 14px; border-radius: 8px; font: 500 13px/1.3 var(--mono); white-space: nowrap;
-  display: flex; justify-content: space-between; gap: 12px;
+.outputs {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  overflow: hidden;
+  background: var(--panel);
 }
-.tab small { color: var(--ink-3); font-size: 11px; }
-.tab:hover { background: #ffffff08; color: var(--ink); }
-.tab[aria-selected="true"] { background: var(--acid-dim); color: var(--acid); }
-.tab[aria-selected="true"] small { color: var(--acid); opacity: .7; }
-.tab .tier { font-size: 10px; letter-spacing: .1em; padding: 2px 5px; border-radius: 3px; border: 1px solid currentColor; opacity: .8; }
+.outputs > * { min-width: 0; }
+.tabs {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px;
+  border-right: 1px solid var(--line);
+  background: var(--bg-2);
+}
+.tab {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  cursor: pointer;
+  text-align: left;
+  min-height: 44px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  font: 500 12.5px/1.35 var(--mono);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: background-color .15s ease, color .15s ease;
+}
+.tab .tier {
+  flex: none;
+  font-size: 11px;
+  letter-spacing: .08em;
+  padding: 3px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--line-2);
+  color: var(--ink-3);
+}
+.tab .tier.pro { border-color: var(--signal); color: var(--signal); }
+.tab[aria-selected="true"] { background: var(--signal-dim); color: var(--signal); }
+.tab[aria-selected="true"] .tier { border-color: var(--signal); color: var(--signal); }
+@media (hover: hover) and (pointer: fine) { .tab:not([aria-selected="true"]):hover { background: var(--wash-2); color: var(--ink); } }
+@media (max-width: 840px) {
+  .outputs { grid-template-columns: minmax(0, 1fr); }
+  .tabs { flex-direction: row; flex-wrap: wrap; border-right: 0; border-bottom: 1px solid var(--line); }
+  .tab { flex: 1 1 calc(50% - 2px); }
+  .tab .label { min-width: 0; overflow-wrap: anywhere; }
+}
+.code-pane { display: flex; flex-direction: column; min-width: 0; }
+.code-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px 8px 22px;
+  border-bottom: 1px solid var(--line);
+  font: 500 11.5px/1.4 var(--mono);
+  color: var(--ink-3);
+}
+.code-bar .fname { min-width: 0; overflow-wrap: anywhere; font-size: 11px; line-height: 1.4; }
 .code {
-  margin: 0; padding: 24px 26px; overflow: auto; min-height: 360px; max-height: 460px;
-  font: 13px/1.7 var(--mono); color: var(--ink-2); tab-size: 2;
+  margin: 0;
+  padding: 20px 22px 22px;
+  min-height: 470px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 12.8px/1.68 var(--mono);
+  color: var(--ink-2);
+  tab-size: 2;
 }
 .code .c { color: var(--ink-3); font-style: italic; }
-.code .s { color: #e8c07d; }
+.code .s { color: var(--code-s); }
 .code .k { color: var(--sky); }
-.code .a { color: var(--acid); }
-.code .r { color: var(--rust); }
+.code .a { color: var(--signal); }
+@media (max-width: 640px) {
+  .code { padding: 16px; min-height: 0; font-size: 12px; }
+  .code-bar { padding-left: 16px; }
+}
 
 /* pricing */
-.plans { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; align-items: stretch; }
-@media (max-width: 960px) { .plans { grid-template-columns: 1fr; max-width: 560px; } }
+.plans {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--line);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
 .plan {
-  position: relative; display: flex; flex-direction: column;
-  padding: 28px 26px 26px; border: 1px solid var(--line-2); border-radius: 14px; background: var(--bg-2);
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  padding: 26px 24px 24px;
+  background: var(--bg-2);
+  min-width: 0;
 }
-.plan.featured { border-color: var(--acid); background: linear-gradient(180deg, #181c0f, var(--bg-2) 55%); box-shadow: 0 0 0 4px var(--acid-dim); }
-.plan .flag { position: absolute; top: -11px; left: 24px; font: 600 10px/1 var(--mono); letter-spacing: .12em; text-transform: uppercase; padding: 6px 8px; border-radius: 4px; background: var(--acid); color: var(--bg); }
-.plan-name { font: 600 13px/1 var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--ink-2); }
-.plan-code { font: 11px/1 var(--mono); color: var(--ink-3); margin-left: 6px; text-transform: none; letter-spacing: 0; }
-.price { display: flex; align-items: baseline; gap: 8px; margin: 18px 0 4px; }
-.price b { font: 700 52px/1 var(--sans); letter-spacing: -.04em; font-variant-numeric: tabular-nums; }
-.price span { font-size: 14px; color: var(--ink-3); }
-.plan-sub { margin: 0 0 22px; font-size: 14px; color: var(--ink-2); min-height: 2.9em; }
-.feats { list-style: none; margin: 0 0 26px; padding: 22px 0 0; border-top: 1px dashed var(--line-2); display: grid; gap: 11px; font-size: 14px; color: var(--ink-2); }
-.feats li { position: relative; padding-left: 26px; }
-.feats li::before { content: "+"; position: absolute; left: 0; top: 0; font: 600 14px/1.6 var(--mono); color: var(--acid); }
-.feats li.inherit::before { content: "="; color: var(--ink-3); }
-.feats code { font-size: .9em; color: var(--ink); }
-.plan .btn { width: 100%; margin-top: auto; padding: 14px 18px; }
-.plan-note { margin-top: 10px; font: 11.5px/1.4 var(--mono); color: var(--ink-3); text-align: center; min-height: 1.4em; }
-.billing-note { margin-top: 22px; font: 12.5px/1.6 var(--mono); color: var(--ink-3); }
-.billing-note[hidden] { display: none; }
-.trust { display: grid; grid-template-columns: repeat(4, 1fr); gap: 0; margin-top: 40px; border: 1px solid var(--line); border-radius: var(--radius); }
-@media (max-width: 860px) { .trust { grid-template-columns: repeat(2, 1fr); } }
-.trust div { padding: 18px 20px; font-size: 13.5px; color: var(--ink-3); border-right: 1px solid var(--line); }
-.trust div:last-child { border-right: 0; }
-@media (max-width: 860px) { .trust div:nth-child(2) { border-right: 0; } .trust div:nth-child(-n+2) { border-bottom: 1px solid var(--line); } }
-.trust b { display: block; margin-bottom: 4px; color: var(--ink); font-weight: 600; font-size: 14px; }
-
-/* activation steps */
-.steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
-@media (max-width: 900px) { .steps { grid-template-columns: 1fr; } }
-.step { padding: 24px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-2); }
-.step .n { font: 600 12px/1 var(--mono); color: var(--acid); letter-spacing: .08em; }
-.step h3 { margin: 12px 0 8px; font-size: 17px; letter-spacing: -.01em; }
-.step p { margin: 0 0 14px; font-size: 14px; color: var(--ink-2); }
-.snip { display: block; padding: 10px 12px; border-radius: 6px; background: var(--bg); border: 1px solid var(--line); font: 12.5px/1.5 var(--mono); color: var(--ink); overflow-x: auto; white-space: nowrap; }
-
-/* faq */
-.faq { display: grid; gap: 0; border-top: 1px solid var(--line); }
-.faq details { border-bottom: 1px solid var(--line); }
-.faq summary { cursor: pointer; list-style: none; display: flex; justify-content: space-between; gap: 24px; padding: 22px 4px; font-size: 17px; font-weight: 600; letter-spacing: -.01em; }
-.faq summary::-webkit-details-marker { display: none; }
-.faq summary::after { content: "+"; font: 400 22px/1 var(--mono); color: var(--ink-3); transition: transform .2s ease; }
-.faq details[open] summary::after { transform: rotate(45deg); color: var(--acid); }
-.faq .ans { padding: 0 4px 24px; max-width: 46em; color: var(--ink-2); font-size: 15px; }
-.faq .ans p { margin: 0 0 10px; }
-.faq code { color: var(--ink); font-size: .9em; }
-
-/* success banner */
-.success { padding: 40px 0 0; border: 0; }
-.success[hidden] { display: none; }
-.success-card {
-  position: relative; overflow: hidden;
-  padding: 32px; border: 1px solid var(--acid); border-radius: 14px;
-  background: radial-gradient(ellipse 60% 120% at 100% 0%, #c8f53c1c, transparent 60%), var(--bg-2);
+.plan.featured { background: var(--featured-bg); }
+.plan-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-height: 24px; }
+.plan-name { font: 600 16px/1.2 var(--sans); letter-spacing: -.01em; }
+.plan-code { font: 400 11px/1 var(--mono); color: var(--ink-3); }
+.plan .flag {
+  margin-left: auto;
+  font: 600 11px/1 var(--mono);
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  padding: 5px 7px;
+  border-radius: 4px;
+  background: var(--signal);
+  color: var(--signal-ink);
 }
-.success-card h2 { font-size: clamp(26px, 3vw, 34px); }
-.success-card .lead { margin: 0 0 26px; color: var(--ink-2); max-width: 44em; }
-.success-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
-@media (max-width: 860px) { .success-grid { grid-template-columns: 1fr; } .success-card { padding: 24px 20px; } }
-.success-grid > div { padding: 20px; border: 1px solid var(--line-2); border-radius: var(--radius); background: var(--bg); }
-.success-grid h3 { margin: 0 0 10px; font: 600 12px/1 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--ink-3); }
-.success-grid ol { margin: 0; padding-left: 20px; color: var(--ink-2); font-size: 14.5px; display: grid; gap: 10px; }
-.success-grid ol code { color: var(--ink); }
-.cancelled { padding: 28px 0 0; border: 0; }
-.cancelled[hidden] { display: none; }
-.cancelled p { margin: 0; padding: 14px 18px; border: 1px solid var(--line-2); border-radius: var(--radius); background: var(--bg-2); color: var(--ink-2); font-size: 14.5px; }
+.price { display: flex; align-items: baseline; gap: 9px; margin: 18px 0 6px; }
+.price b { font: 650 46px/1 var(--sans); letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
+.price span { font-size: 12.5px; color: var(--ink-3); }
+.plan-sub { margin: 0 0 20px; font-size: 14px; line-height: 1.55; color: var(--ink-2); }
+.feats {
+  list-style: none;
+  margin: 0 0 24px;
+  padding: 18px 0 0;
+  border-top: 1px solid var(--line);
+  display: grid;
+  gap: 10px;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+.feats li { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 9px; align-items: start; }
+.feats li svg { margin-top: 3px; color: var(--signal); }
+.feats li.inherit svg { color: var(--ink-3); }
+.plan .btn { width: 100%; margin-top: auto; }
+.plan-note { margin-top: 10px; font: 400 11.5px/1.45 var(--mono); color: var(--ink-3); text-align: center; min-height: 1.45em; }
+.billing-note { margin: 18px 0 0; font: 400 12.5px/1.6 var(--mono); color: var(--ink-3); }
+@media (max-width: 900px) {
+  .plans { grid-template-columns: minmax(0, 1fr); }
+  .plan { padding: 24px 20px 22px; }
+}
+.trust {
+  margin-top: 14px;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--line);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.trust div { padding: 17px 18px; background: var(--bg-2); min-width: 0; }
+.trust b { display: block; margin-bottom: 4px; color: var(--ink); font-weight: 600; font-size: 13.5px; }
+.trust span { display: block; font-size: 13px; line-height: 1.5; color: var(--ink-3); }
+@media (max-width: 820px) { .trust { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 460px) { .trust { grid-template-columns: minmax(0, 1fr); } }
+
+/* activate */
+.activate-grid { display: grid; grid-template-columns: minmax(0, 1.08fr) minmax(0, .92fr); gap: 20px; align-items: start; }
+.activate-grid > * { min-width: 0; }
+@media (max-width: 920px) { .activate-grid { grid-template-columns: minmax(0, 1fr); } }
+.act-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-2);
+  overflow: hidden;
+}
+.act-steps li { padding: 20px 22px; }
+.act-steps li + li { border-top: 1px solid var(--line); }
+.act-steps h3 { margin: 8px 0 6px; font: 600 16.5px/1.25 var(--sans); letter-spacing: -.01em; }
+.act-steps p { margin: 0 0 12px; font-size: 14px; color: var(--ink-2); }
+.cmd {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 6px 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+}
+.cmd code {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: normal;
+  font: 12.5px/1.6 var(--mono);
+  color: var(--ink);
+}
+.cmd .prompt { color: var(--signal); user-select: none; }
+.exchange {
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  background: var(--panel);
+  padding: 22px;
+}
+.exchange h3 { margin: 0 0 6px; font: 600 18px/1.25 var(--sans); letter-spacing: -.015em; }
+.exchange > p { margin: 0 0 16px; font-size: 14px; color: var(--ink-2); }
 
 /* forms */
-.field { display: grid; gap: 7px; margin-bottom: 14px; }
-.field label { font: 500 12px/1 var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--ink-3); }
+.field { display: grid; gap: 7px; margin-bottom: 12px; }
+.field label { font: 500 12px/1.4 var(--sans); color: var(--ink-2); }
 .input {
-  width: 100%; padding: 12px 14px; border-radius: 8px;
-  border: 1px solid var(--line-2); background: var(--bg-2); color: var(--ink);
-  font: 16px/1.3 var(--mono);
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 13px;
+  border-radius: 8px;
+  border: 1px solid var(--line-2);
+  background: var(--bg-2);
+  color: var(--ink);
+  font: 400 16px/1.35 var(--mono);
+  touch-action: manipulation;
 }
-.input:focus { outline: none; border-color: var(--acid); box-shadow: 0 0 0 3px var(--acid-dim); }
-.input::placeholder { color: var(--ink-3); }
-.err { margin: 10px 0 0; font: 13px/1.5 var(--mono); color: var(--rust); min-height: 1.5em; }
+.input:focus { outline: none; border-color: var(--signal); box-shadow: 0 0 0 3px var(--signal-dim); }
+.input::placeholder { color: var(--ink-3); opacity: 1; }
+.btn-block { width: 100%; }
+.err { margin: 10px 0 0; font: 400 13px/1.5 var(--mono); color: var(--rust); min-height: 1.5em; }
+.err:empty { min-height: 0; margin-top: 0; }
 .token-out { margin-top: 14px; }
-.token-out[hidden] { display: none; }
-.token-meta { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
-.token-meta span { font: 500 11.5px/1 var(--mono); padding: 6px 8px; border-radius: 5px; border: 1px solid var(--line-2); color: var(--ink-2); }
+.token-meta { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.token-meta span { font: 500 11.5px/1.3 var(--mono); padding: 5px 7px; border-radius: 5px; border: 1px solid var(--line-2); color: var(--ink-2); }
 .token-box { display: flex; gap: 8px; align-items: flex-start; }
-.token-box code { flex: 1; min-width: 0; padding: 10px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg-2); font-size: 12px; line-height: 1.5; word-break: break-all; color: var(--acid); max-height: 120px; overflow: auto; }
-.token-help { margin: 10px 0 0; font-size: 13px; color: var(--ink-3); }
-.token-help code { color: var(--ink-2); }
+.token-box code {
+  flex: 1;
+  min-width: 0;
+  padding: 10px 11px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg-2);
+  font-size: 11.5px;
+  line-height: 1.5;
+  word-break: break-all;
+  color: var(--signal);
+  max-height: 128px;
+  overflow: auto;
+}
+.token-help { margin: 10px 0 0; font-size: 12.5px; color: var(--ink-3); }
+.token-help code { font-size: .92em; }
+
+/* faq */
+.faq-grid { display: grid; grid-template-columns: minmax(0, .34fr) minmax(0, .66fr); gap: 20px clamp(28px, 5vw, 64px); align-items: start; }
+.faq-grid > * { min-width: 0; }
+@media (max-width: 820px) { .faq-grid { grid-template-columns: minmax(0, 1fr); } }
+.faq { border-top: 1px solid var(--line); }
+.faq details { border-bottom: 1px solid var(--line); }
+.faq summary {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 20px;
+  min-height: 58px;
+  padding: 16px 2px;
+  font: 600 16px/1.35 var(--sans);
+  letter-spacing: -.01em;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.faq summary::-webkit-details-marker { display: none; }
+.faq summary .ico {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  color: var(--ink-2);
+  transition: transform .2s var(--ease), color .2s ease, border-color .2s ease;
+}
+.faq details[open] summary .ico { transform: rotate(45deg); color: var(--signal); border-color: var(--signal); }
+.faq .ans { padding: 0 2px 20px; max-width: 68ch; color: var(--ink-2); font-size: 14.5px; line-height: 1.65; }
+.faq .ans p { margin: 0 0 10px; }
+.faq .ans p:last-child { margin-bottom: 0; }
+
+/* post-checkout banners */
+.success { padding: 24px 0 0; border: 0; }
+.success-card {
+  padding: 26px;
+  border: 1px solid var(--signal);
+  border-radius: var(--radius);
+  background: var(--success-bg);
+}
+.success-card h2 { font-size: clamp(1.5rem, 2.6vw, 2rem); margin: 0 0 10px; }
+.success-card .lead { margin: 0 0 18px; max-width: 56ch; color: var(--ink-2); font-size: 15px; }
+.success-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 28px; padding-top: 20px; border-top: 1px solid var(--line-2); }
+.success-grid > * { min-width: 0; }
+@media (max-width: 820px) { .success-grid { grid-template-columns: minmax(0, 1fr); gap: 22px; } .success-card { padding: 20px; } }
+.success-grid h3 { margin: 0 0 10px; font: 600 14px/1.3 var(--sans); }
+.success-grid ol { margin: 0; padding-left: 20px; color: var(--ink-2); font-size: 14px; display: grid; gap: 8px; }
+.cancelled { padding: 20px 0 0; border: 0; }
+.cancelled p { margin: 0; padding: 12px 16px; border: 1px solid var(--line-2); border-radius: 10px; background: var(--bg-2); color: var(--ink-2); font-size: 14px; }
 
 /* dialog */
 dialog.checkout {
-  width: min(460px, 100% - 32px); padding: 0; border: 1px solid var(--line-2); border-radius: 14px;
-  background: var(--panel); color: var(--ink);
-  box-shadow: 0 40px 120px -20px #000;
+  width: min(460px, calc(100% - 24px));
+  max-height: calc(100dvh - 24px);
+  padding: 0;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  background: var(--panel);
+  color: var(--ink);
+  box-shadow: var(--dialog-shadow);
+  overflow: auto;
+  overscroll-behavior: contain;
 }
-dialog.checkout::backdrop { background: #050604c2; backdrop-filter: blur(4px); }
-dialog.checkout[open] { animation: rise .22s cubic-bezier(.2,.8,.2,1); }
-@keyframes rise { from { opacity: 0; transform: translateY(10px) scale(.985); } }
-@media (prefers-reduced-motion: reduce) { dialog.checkout[open] { animation: none; } .term-bar .live::before { animation: none; } }
-.dlg-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 22px 24px 18px; border-bottom: 1px solid var(--line); }
-.dlg-head h2 { margin: 6px 0 0; font-size: 22px; }
-.dlg-x { appearance: none; border: 0; background: transparent; color: var(--ink-3); cursor: pointer; font: 22px/1 var(--mono); padding: 4px 6px; border-radius: 6px; }
-.dlg-x:hover { color: var(--ink); background: #ffffff0a; }
-.dlg-body { padding: 22px 24px 24px; }
-.dlg-sum { display: flex; justify-content: space-between; align-items: baseline; padding: 14px 16px; border-radius: 8px; border: 1px dashed var(--line-2); margin-bottom: 18px; font-size: 14px; color: var(--ink-2); }
-.dlg-sum b { font: 700 24px/1 var(--sans); color: var(--ink); letter-spacing: -.02em; }
-.dlg-fine { margin: 14px 0 0; font-size: 12.5px; color: var(--ink-3); line-height: 1.55; }
-.dlg-body .btn { width: 100%; padding: 14px; }
+dialog.checkout::backdrop { background: var(--backdrop); }
+dialog.checkout[open] { animation: rise .2s var(--ease); }
+@keyframes rise { from { opacity: 0; transform: translateY(8px) scale(.985); } }
+@media (prefers-reduced-motion: reduce) {
+  dialog.checkout[open] { animation: none; }
+  .faq summary .ico, .btn, .arrow, .copy { transition: none; }
+}
+.dlg-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 20px 22px 16px; border-bottom: 1px solid var(--line); }
+.dlg-head h2 { margin: 0; font-size: 22px; letter-spacing: -.02em; }
+.dlg-x {
+  appearance: none;
+  border: 1px solid var(--line-2);
+  background: transparent;
+  color: var(--ink-2);
+  cursor: pointer;
+  width: 38px;
+  height: 38px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  touch-action: manipulation;
+}
+.dlg-x:active { transform: scale(.96); }
+.dlg-body { padding: 20px 22px 22px; }
+.dlg-sum {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 16px;
+  padding: 0 0 14px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 16px;
+  font-size: 14px;
+  color: var(--ink-2);
+}
+.dlg-sum b { font: 650 26px/1 var(--sans); color: var(--ink); letter-spacing: -.02em; white-space: nowrap; }
+.dlg-fine { margin: 12px 0 0; font-size: 12.5px; line-height: 1.55; color: var(--ink-3); }
+@media (max-width: 400px) { .dlg-head { padding: 18px 16px 14px; } .dlg-body { padding: 18px 16px 20px; } }
 
 /* footer */
-footer { border-top: 1px solid var(--line); padding: 40px 0 56px; color: var(--ink-3); font-size: 13.5px; }
-footer .wrap { display: flex; flex-wrap: wrap; gap: 16px 32px; align-items: center; }
-footer nav { display: flex; gap: 20px; margin-left: auto; }
-footer a { text-decoration: none; }
-footer a:hover { color: var(--ink); }
+footer {
+  border-top: 1px solid var(--line);
+  padding: 26px 0 calc(34px + env(safe-area-inset-bottom, 0px));
+  color: var(--ink-3);
+  font-size: 13px;
+}
+footer .wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 28px; }
+footer .foot-brand { display: inline-flex; align-items: center; gap: 8px; color: var(--ink-2); font: 500 13px/1.4 var(--mono); }
+footer .foot-pro { font: 600 11px/1 var(--mono); letter-spacing: .1em; padding: 3px 5px; border-radius: 4px; border: 1px solid var(--signal); color: var(--signal); }
+footer nav { display: flex; flex-wrap: wrap; gap: 0 20px; margin-left: auto; }
+footer nav a { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px; text-decoration: none; }
+@media (hover: hover) and (pointer: fine) { footer a:hover { color: var(--ink); } }
+@media (max-width: 640px) { footer nav { margin-left: 0; } }
 </style>
 </head>
 <body>
 
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <symbol id="i-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.5 6.4 12 13 4.5"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 8h10M8.5 4l4 4-4 4"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></symbol>
+  <symbol id="i-close" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="10" cy="10" r="3.4"/><path d="M10 2.2v2M10 15.8v2M2.2 10h2M15.8 10h2M4.5 4.5l1.4 1.4M14.1 14.1l1.4 1.4M15.5 4.5l-1.4 1.4M5.9 14.1l-1.4 1.4"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M16.5 12.4A6.8 6.8 0 0 1 7.6 3.5 7 7 0 1 0 16.5 12.4Z"/></symbol>
+</svg>
+
 <header class="nav">
   <div class="wrap">
     <a class="brand" href="#top" aria-label="wire2mcp Pro home">
-      <svg width="26" height="26" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#1a1c16" stroke="#33372c"/><path d="M5 11h8M5 16h14M5 21h5" stroke="#5a5d52" stroke-width="2.4" stroke-linecap="round"/><path d="M19 11l8 5-8 5" fill="none" stroke="#c8f53c" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <svg width="26" height="26" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#111316" stroke="#2a2f36"/><path d="M5 11h8M5 16h14M5 21h5" stroke="#737a83" stroke-width="2.2" stroke-linecap="round"/><path d="M19 11l8 5-8 5" fill="none" stroke="#c6f24a" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
       wire2mcp <span class="pro">PRO</span>
     </a>
     <nav class="nav-links" aria-label="Sections">
       <a href="#how">How it works</a>
+      <a href="#compare">Free vs Pro</a>
       <a href="#outputs">Outputs</a>
       <a href="#pricing">Pricing</a>
       <a href="#activate">Activate</a>
       <a href="#faq">FAQ</a>
     </nav>
-    <a class="btn btn-acid" href="#pricing">Get Pro</a>
+    <div class="nav-actions">
+      <button class="theme-toggle" type="button" id="theme-toggle" aria-label="Switch to night mode" title="Switch to night mode">
+        <svg class="ico-sun" width="18" height="18" aria-hidden="true" focusable="false"><use href="#i-sun"/></svg>
+        <svg class="ico-moon" width="18" height="18" aria-hidden="true" focusable="false"><use href="#i-moon"/></svg>
+      </button>
+      <a class="btn btn-primary btn-sm" href="#pricing">Get Pro</a>
+    </div>
   </div>
 </header>
 
@@ -358,33 +968,32 @@ footer a:hover { color: var(--ink); }
   <section class="success" id="success" hidden aria-live="polite">
     <div class="wrap">
       <div class="success-card">
-        <div class="eyebrow"><span class="dot"></span>Payment received</div>
         <h2>Your wire2mcp Pro license is on its way.</h2>
-        <p class="lead">We email a license code to the address you used at checkout, usually within a minute. Check spam if you don't see it. Activation runs entirely on your machine; the key is verified offline.</p>
+        <p class="lead">We email a license code and a signed offline token to the address you used at checkout, usually within a minute. Check spam if you don't see it. Activation runs entirely on your machine; the key is verified offline.</p>
         <div class="success-grid">
           <div>
             <h3>Activate in your terminal</h3>
             <ol>
-              <li>Open the email titled <em>wire2mcp Pro license</em> and copy the code.</li>
+              <li>Open the email titled <em>Your wire2mcp Pro license key</em> and copy the code.</li>
               <li>Run <code>wire2mcp auth activate &lt;CODE&gt;</code></li>
               <li>Try it: <code>wire2mcp bundle session.har -o ./my-mcp</code></li>
             </ol>
           </div>
           <div>
             <h3>Or exchange the code here</h3>
-            <form id="exchange-form" novalidate>
+            <form class="exchange-form" id="exchange-form" novalidate>
               <div class="field">
                 <label for="exchange-code">License code from email</label>
-                <input class="input" id="exchange-code" name="code" autocomplete="off" spellcheck="false" placeholder="W2M-…" required>
+                <input class="input" id="exchange-code" name="code" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="W2M-…" required>
               </div>
-              <button class="btn btn-ghost" type="submit" id="exchange-btn">Get offline token</button>
+              <button class="btn btn-ghost btn-block" type="submit" id="exchange-btn">Get offline token</button>
               <p class="err" id="exchange-err" role="alert"></p>
             </form>
             <div class="token-out" id="token-out" hidden>
               <div class="token-meta" id="token-meta"></div>
               <div class="token-box">
                 <code id="token-value"></code>
-                <button class="copy" type="button" data-copy-target="token-value">COPY</button>
+                <button class="copy" type="button" data-copy-target="token-value">Copy</button>
               </div>
               <p class="token-help">For CI or headless machines, set it as <code>WIRE2MCP_LICENSE</code> in your environment.</p>
             </div>
@@ -399,32 +1008,40 @@ footer a:hover { color: var(--ink); }
   </section>
 
   <div class="hero">
-    <div class="wrap">
+    <div class="wrap hero-grid">
       <div>
-        <div class="eyebrow"><span class="dot"></span>Local traffic → verified tools</div>
-        <h1>Capture once. <span class="strike">13 headers.</span> <span class="acid">3 that matter.</span></h1>
-        <p class="lede">wire2mcp replays your captured HTTP traffic until only the required inputs are left, infers the schema, and exports clean Python, TypeScript, <code>curl</code>, and MCP servers with credentials kept in environment variables. It runs locally.</p>
+        <h1>Ship the request. <span class="dim">Not the noise.</span></h1>
+        <p class="lede">wire2mcp replays captured HTTP traffic until only the required headers, cookies and query inputs remain, then exports clean <strong>Python</strong>, <strong>TypeScript</strong>, <strong>curl</strong> and <strong>MCP servers</strong>. Credentials stay isolated in <code>WIRE2MCP_*</code> env vars. Everything runs locally.</p>
         <div class="cta-row">
-          <a class="btn btn-acid" href="#pricing">Get wire2mcp Pro <span class="arrow" aria-hidden="true">→</span></a>
-          <a class="btn btn-ghost" href="https://github.com/jimmer-code/wire2mcp" rel="noopener">Free on GitHub</a>
+          <a class="btn btn-primary" href="#pricing">Get wire2mcp Pro <svg class="arrow" width="15" height="15" aria-hidden="true"><use href="#i-arrow"/></svg></a>
+          <a class="btn btn-ghost" href="https://github.com/jimmer-code/wire2mcp" rel="noopener">Read the MIT source</a>
         </div>
-        <div class="install">
-          <span class="prompt" aria-hidden="true">$</span>
-          <code id="install-cmd">git clone https://github.com/jimmer-code/wire2mcp &amp;&amp; cd wire2mcp &amp;&amp; uv sync --all-extras</code>
-          <button class="copy" type="button" data-copy-target="install-cmd">COPY</button>
+        <div class="quickstart">
+          <div class="quickstart-head"><span>Install &amp; run locally</span><span>Python 3.12+ · uv</span></div>
+          <div class="install">
+            <span class="prompt" aria-hidden="true">$</span>
+            <code id="install-cmd">git clone <span class="nw">https://github.com/jimmer-code/wire2mcp</span> &amp;&amp; cd wire2mcp &amp;&amp; uv sync --all-extras</code>
+            <button class="copy" type="button" data-copy-target="install-cmd">Copy</button>
+          </div>
         </div>
       </div>
 
-      <figure class="term" style="margin:0" aria-label="Animated example: wire2mcp ablating a captured request down to its required headers">
-        <div class="term-bar"><i></i><i></i><i></i><span>wire2mcp ablate session.har</span><span class="live" id="term-state">probing</span></div>
-        <div class="term-body">
-          <div class="req-line"><span class="m">GET</span> https://api.shop.example/v2/orders/{order_id}</div>
-          <ul class="hdrs" id="hdrs"></ul>
+      <figure class="bench" aria-label="Animated example of wire2mcp ablating a captured request down to its required headers">
+        <div class="bench-top">
+          <span class="path">session.har</span>
+          <span>empirical ablation</span>
+          <span class="state" id="term-state">probing</span>
         </div>
-        <div class="term-foot">
-          <div>Inputs<b id="stat-in">0</b></div>
-          <div>Required<b class="acid" id="stat-keep">–</b></div>
-          <div>Probes<b id="stat-probes">0</b></div>
+        <div class="bench-req">
+          <div class="line"><span class="m">GET</span><span class="url">https://api.shop.example/v2/orders/<wbr>{order_id}</span></div>
+          <div class="note">illustrative capture · 13 request headers</div>
+        </div>
+        <ul class="hdrs" id="hdrs" aria-hidden="true"></ul>
+        <div class="bench-foot">
+          <span>inputs <b id="stat-in">13</b></span>
+          <span>required <b class="sig" id="stat-keep">–</b></span>
+          <span>probes <b id="stat-probes">0</b></span>
+          <span class="out">→ client.py · mcp_server.py</span>
         </div>
       </figure>
     </div>
@@ -433,22 +1050,106 @@ footer a:hover { color: var(--ink); }
   <section id="how">
     <div class="wrap">
       <div class="sec-head">
-        <div class="sec-num"><b>01</b> / How it works</div>
-        <div>
-          <h2>Replay tells you what matters.</h2>
-          <p>Browser and mobile traffic is noisy: tracking cookies, fingerprint headers, volatile fields, binary payloads. wire2mcp tests each input with real replays and keeps only the ones the server actually requires.</p>
+        <h2>Replay tells you what matters.</h2>
+        <p>Browser and mobile traffic is noisy: tracking cookies, fingerprint headers, volatile fields, binary payloads. wire2mcp tests each input with real replays and keeps only what the server actually requires.</p>
+      </div>
+      <ol class="pipeline">
+        <li><span class="step-no">01 / INGEST</span><h3>Ingest</h3><p>HAR 1.2, <code>.mitm</code> files without mitmproxy installed, or a live <code>mitmdump</code> session.</p></li>
+        <li><span class="step-no">02 / DECODE</span><h3>Decode</h3><p>JSON, forms, GraphQL, SSE, schema-less Protobuf, gRPC and gRPC-Web frames.</p></li>
+        <li><span class="step-no">03 / ABLATE</span><h3>Ablate</h3><p>QuickXplain bisection finds the minimal header, cookie and query set in O(K log N/K) probes.</p></li>
+        <li><span class="step-no">04 / DIAGNOSE</span><h3>Diagnose</h3><p>Flags TLS JA3 gates, replay nonces and signatures, then picks the right client engine.</p></li>
+        <li><span class="step-no">05 / INFER</span><h3>Infer</h3><p>Merges samples into optional, nullable and enum schemas. Credentials move to <code>WIRE2MCP_*</code>.</p></li>
+        <li><span class="step-no">06 / VERIFY</span><h3>Verify</h3><p>Scans every generated file for leaked secrets and replays it in a clean subprocess.</p></li>
+      </ol>
+      <div class="proto-bar">
+        <h3>Also decodes</h3>
+        <div class="protos" aria-label="Supported protocols">
+          <span class="chip">HTTP/1.1</span><span class="chip">HTTP/2</span><span class="chip">JSON</span><span class="chip">x-www-form-urlencoded</span><span class="chip">GraphQL</span><span class="chip">SSE</span><span class="chip">Protobuf (no .proto)</span><span class="chip">gRPC</span><span class="chip">gRPC-Web</span><span class="chip">gRPC-Web-Text</span><span class="chip">curl_cffi TLS impersonation</span>
         </div>
       </div>
-      <ol class="pipe pipe-wrap">
-        <li><h3>Ingest</h3><p>HAR 1.2, <code>.mitm</code> files without mitmproxy installed, or a live <code>mitmdump</code> session.</p></li>
-        <li><h3>Decode</h3><p>JSON, forms, GraphQL, SSE, schema-less Protobuf, gRPC and gRPC-Web frames.</p></li>
-        <li><h3>Ablate</h3><p>QuickXplain bisection finds the minimal header, cookie and query set in O(K log N/K) probes.</p></li>
-        <li><h3>Diagnose</h3><p>Flags TLS JA3 gates, replay nonces and signatures, then picks the right client engine.</p></li>
-        <li><h3>Infer</h3><p>Merges samples into optional, nullable and enum schemas. Credentials move to <code>WIRE2MCP_*</code>.</p></li>
-        <li><h3>Verify</h3><p>Scans every generated file for leaked secrets and replays it in a clean subprocess.</p></li>
-      </ol>
-      <div class="protos" aria-label="Supported protocols">
-        <span class="chip">HTTP/1.1</span><span class="chip">HTTP/2</span><span class="chip">JSON</span><span class="chip">x-www-form-urlencoded</span><span class="chip">GraphQL</span><span class="chip">SSE</span><span class="chip">Protobuf (no .proto)</span><span class="chip">gRPC</span><span class="chip">gRPC-Web</span><span class="chip">gRPC-Web-Text</span><span class="chip">curl_cffi TLS impersonation</span>
+    </div>
+  </section>
+
+  <section id="compare">
+    <div class="wrap">
+      <div class="sec-head">
+        <h2>The engine is MIT. Pro is the deploy kit.</h2>
+        <p>Single-endpoint capture, ablation and export stay free forever. Pro unlocks unlimited multi-endpoint MCP bundles, full spec export for your team's CI, and an offline license you actually own.</p>
+      </div>
+      <div class="cmp-frame">
+        <table class="cmp">
+          <colgroup><col class="c-feat"><col><col><col></colgroup>
+          <thead>
+            <tr>
+              <th scope="col">Capability</th>
+              <th scope="col">Community<span class="meta">$0 · MIT</span></th>
+              <th scope="col" class="col-indie">Pro Indie <span class="pop">Popular</span><span class="meta">$39 · 1 seat</span></th>
+              <th scope="col">Pro Team<span class="meta">$99 · 5 seats</span></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">HAR, <code>.mitm</code> and live <code>mitmdump</code> capture</th>
+              <td data-label="Community"><span class="yes"><svg width="14" height="14" aria-hidden="true"><use href="#i-check"/></svg>Included</span></td>
+              <td data-label="Pro Indie" class="col-indie"><span class="yes"><svg width="14" height="14" aria-hidden="true"><use href="#i-check"/></svg>Included</span></td>
+              <td data-label="Pro Team"><span class="yes"><svg width="14" height="14" aria-hidden="true"><use href="#i-check"/></svg>Included</span></td>
+            </tr>
+            <tr>
+              <th scope="row">HTTP/1.1, HTTP/2, GraphQL, SSE, Protobuf, gRPC &amp; gRPC-Web codecs</th>
+              <td data-label="Community"><span class="yes"><svg width="14" height="14" aria-hidden="true"><use href="#i-check"/></svg>Included</span></td>
+              <td data-label="Pro Indie" class="col-indie"><span class="yes"><svg width="14" height="14" aria-hidden="true"><use href="#i-check"/></svg>Included</span></td>
+              <td data-label="Pro Team"><span class="yes"><svg width="14" height="14" aria-hidden="true"><use href="#i-check"/></svg>Included</span></td>
+            </tr>
+            <tr>
+              <th scope="row">Empirical ablation, TLS JA3 &amp; signature diagnosis</th>
+              <td data-label="Community"><span class="yes"><svg width="14" height="14" aria-hidden="true"><use href="#i-check"/></svg>Included</span></td>
+              <td data-label="Pro Indie" class="col-indie"><span class="yes"><svg width="14" height="14" aria-hidden="true"><use href="#i-check"/></svg>Included</span></td>
+              <td data-label="Pro Team"><span class="yes"><svg width="14" height="14" aria-hidden="true"><use href="#i-check"/></svg>Included</span></td>
+            </tr>
+            <tr>
+              <th scope="row">Python, TypeScript, <code>curl</code> &amp; stdio MCP export</th>
+              <td data-label="Community"><span class="yes"><svg width="14" height="14" aria-hidden="true"><use href="#i-check"/></svg>Included</span></td>
+              <td data-label="Pro Indie" class="col-indie"><span class="yes"><svg width="14" height="14" aria-hidden="true"><use href="#i-check"/></svg>Included</span></td>
+              <td data-label="Pro Team"><span class="yes"><svg width="14" height="14" aria-hidden="true"><use href="#i-check"/></svg>Included</span></td>
+            </tr>
+            <tr>
+              <th scope="row">Credential isolation, leak gate &amp; replay <code>verify</code></th>
+              <td data-label="Community"><span class="yes"><svg width="14" height="14" aria-hidden="true"><use href="#i-check"/></svg>Included</span></td>
+              <td data-label="Pro Indie" class="col-indie"><span class="yes"><svg width="14" height="14" aria-hidden="true"><use href="#i-check"/></svg>Included</span></td>
+              <td data-label="Pro Team"><span class="yes"><svg width="14" height="14" aria-hidden="true"><use href="#i-check"/></svg>Included</span></td>
+            </tr>
+            <tr>
+              <th scope="row"><code>wire2mcp bundle</code><span class="sub">Multi-endpoint MCP server project</span></th>
+              <td data-label="Community">Up to 2 endpoints</td>
+              <td data-label="Pro Indie" class="col-indie">Unlimited endpoints<span class="sub">+ Dockerfile, mcp-config.json, openapi.json</span></td>
+              <td data-label="Pro Team">Unlimited endpoints<span class="sub">+ Dockerfile, mcp-config.json, openapi.json</span></td>
+            </tr>
+            <tr>
+              <th scope="row"><code>wire2mcp export-spec</code><span class="sub">OpenAPI 3.1, Postman v2.1, pytest contract tests</span></th>
+              <td data-label="Community">1-endpoint <code>--preview</code></td>
+              <td data-label="Pro Indie" class="col-indie">Unlimited endpoints</td>
+              <td data-label="Pro Team">Unlimited endpoints</td>
+            </tr>
+            <tr>
+              <th scope="row">Offline Ed25519 license file</th>
+              <td data-label="Community"><span class="dash">—</span></td>
+              <td data-label="Pro Indie" class="col-indie">1 developer seat</td>
+              <td data-label="Pro Team">5 developer seats</td>
+            </tr>
+            <tr>
+              <th scope="row">CI &amp; headless use via <code>WIRE2MCP_LICENSE</code></th>
+              <td data-label="Community"><span class="dash">—</span></td>
+              <td data-label="Pro Indie" class="col-indie">Included</td>
+              <td data-label="Pro Team">Included</td>
+            </tr>
+            <tr class="price-row">
+              <th scope="row">Price</th>
+              <td data-label="Community">$0 forever</td>
+              <td data-label="Pro Indie" class="col-indie">$39 one-time</td>
+              <td data-label="Pro Team">$99 one-time</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
     </div>
   </section>
@@ -456,20 +1157,23 @@ footer a:hover { color: var(--ink); }
   <section id="outputs">
     <div class="wrap">
       <div class="sec-head">
-        <div class="sec-num"><b>02</b> / Outputs</div>
-        <div>
-          <h2>From one capture to code you'd ship.</h2>
-          <p>The free CLI exports per-endpoint clients and MCP servers. Pro turns a whole capture into a deployable MCP server project and the contract docs your team expects.</p>
-        </div>
+        <h2>From one capture to code you'd ship.</h2>
+        <p>The free CLI exports per-endpoint clients and MCP servers. Pro turns a whole capture into a deployable MCP server project and the contract docs your team expects.</p>
       </div>
       <div class="outputs">
         <div class="tabs" role="tablist" aria-label="Generated outputs" id="tabs">
-          <button class="tab" role="tab" id="tab-export" aria-controls="panel-code" aria-selected="true" data-panel="export">wire2mcp export <small>free</small></button>
-          <button class="tab" role="tab" id="tab-mcp" aria-controls="panel-code" aria-selected="false" data-panel="mcp">mcp_server.py <small>free</small></button>
-          <button class="tab" role="tab" id="tab-bundle" aria-controls="panel-code" aria-selected="false" data-panel="bundle">wire2mcp bundle <span class="tier">PRO</span></button>
-          <button class="tab" role="tab" id="tab-spec" aria-controls="panel-code" aria-selected="false" data-panel="spec">wire2mcp export-spec <span class="tier">PRO</span></button>
+          <button class="tab" role="tab" id="tab-export" aria-controls="panel-code" aria-selected="true" data-panel="export"><span class="label">wire2mcp export</span><span class="tier">Free</span></button>
+          <button class="tab" role="tab" id="tab-mcp" aria-controls="panel-code" aria-selected="false" data-panel="mcp"><span class="label">mcp_server.py</span><span class="tier">Free</span></button>
+          <button class="tab" role="tab" id="tab-bundle" aria-controls="panel-code" aria-selected="false" data-panel="bundle"><span class="label">wire2mcp bundle</span><span class="tier pro">Pro</span></button>
+          <button class="tab" role="tab" id="tab-spec" aria-controls="panel-code" aria-selected="false" data-panel="spec"><span class="label">wire2mcp export-spec</span><span class="tier pro">Pro</span></button>
         </div>
-        <pre class="code" id="panel-code" role="tabpanel" aria-labelledby="tab-export" tabindex="0"></pre>
+        <div class="code-pane">
+          <div class="code-bar">
+            <span class="fname" id="code-fname">terminal — wire2mcp export</span>
+            <button class="copy" type="button" data-copy-target="panel-code">Copy</button>
+          </div>
+          <pre class="code" id="panel-code" role="tabpanel" aria-labelledby="tab-export" tabindex="0"></pre>
+        </div>
       </div>
     </div>
   </section>
@@ -477,56 +1181,63 @@ footer a:hover { color: var(--ink); }
   <section id="pricing">
     <div class="wrap">
       <div class="sec-head">
-        <div class="sec-num"><b>03</b> / Pricing</div>
-        <div>
-          <h2>Pay once. Keep it.</h2>
-          <p>The CLI stays MIT and free. Pro is a one-time lifetime license with an offline Ed25519 key: no subscription, no account server, no telemetry.</p>
-        </div>
+        <h2>Pay once. Keep the license.</h2>
+        <p>The CLI stays MIT and free. Pro is a one-time lifetime license signed with Ed25519 and checked locally: no subscription, no account server, no telemetry.</p>
       </div>
 
       <div class="plans" id="plans">
         <article class="plan">
-          <div class="plan-name">Community</div>
-          <div class="price"><b>$0</b><span>MIT, forever</span></div>
-          <p class="plan-sub">The open-source CLI for capturing and exporting a single endpoint.</p>
+          <div class="plan-head">
+            <div class="plan-name">Community</div>
+            <span class="plan-code">MIT</span>
+          </div>
+          <div class="price"><b>$0</b><span>forever</span></div>
+          <p class="plan-sub">The open-source CLI for capturing, ablating and exporting endpoints or small MCP servers.</p>
           <ul class="feats">
-            <li>HAR and <code>.mitm</code> ingest, live <code>mitmdump</code> capture</li>
-            <li>Single-endpoint replay ablation</li>
-            <li>Python, TypeScript, <code>curl</code> and MCP export</li>
-            <li>Credential isolation and leak scanning</li>
-            <li>Terminal workbench (<code>wire2mcp tui</code>)</li>
+            <li><svg width="15" height="15" aria-hidden="true"><use href="#i-check"/></svg><span>HAR and <code>.mitm</code> ingest, live <code>mitmdump</code> capture</span></li>
+            <li><svg width="15" height="15" aria-hidden="true"><use href="#i-check"/></svg><span>Empirical replay ablation and TLS diagnosis</span></li>
+            <li><svg width="15" height="15" aria-hidden="true"><use href="#i-check"/></svg><span>Python, TypeScript, <code>curl</code> and stdio MCP export</span></li>
+            <li><svg width="15" height="15" aria-hidden="true"><use href="#i-check"/></svg><span>Credential isolation and leak scanning</span></li>
+            <li><svg width="15" height="15" aria-hidden="true"><use href="#i-check"/></svg><span><code>wire2mcp bundle</code> up to 2 endpoints; 1-endpoint <code>export-spec --preview</code></span></li>
+            <li><svg width="15" height="15" aria-hidden="true"><use href="#i-check"/></svg><span>Terminal workbench (<code>wire2mcp tui</code>)</span></li>
           </ul>
           <a class="btn btn-ghost" href="https://github.com/jimmer-code/wire2mcp" rel="noopener">View on GitHub</a>
           <div class="plan-note">git clone · uv sync</div>
         </article>
 
         <article class="plan featured" data-plan="pro_indie">
-          <span class="flag">Most popular</span>
-          <div class="plan-name"><span data-field="name">Pro Indie</span><span class="plan-code">pro_indie</span></div>
-          <div class="price"><b data-field="price">$39</b><span>one-time · lifetime</span></div>
+          <div class="plan-head">
+            <div class="plan-name"><span data-field="name">Pro Indie</span></div>
+            <span class="plan-code">pro_indie</span>
+            <span class="flag">Most popular</span>
+          </div>
+          <div class="price"><b data-field="price">$39</b><span>USD · one-time · lifetime</span></div>
           <p class="plan-sub">For one developer who turns captures into MCP servers they actually deploy.</p>
           <ul class="feats">
-            <li class="inherit">Everything in Community</li>
-            <li><code>wire2mcp bundle</code>: unlimited multi-endpoint MCP server projects with a Dockerfile and Claude / Cursor config</li>
-            <li><code>wire2mcp export-spec</code>: OpenAPI 3.1, Postman v2.1 and pytest contract tests</li>
-            <li>Offline Ed25519 license key, zero telemetry</li>
-            <li><span data-field="seats">1 developer seat</span></li>
+            <li class="inherit"><svg width="15" height="15" aria-hidden="true"><use href="#i-check"/></svg><span>Everything in Community</span></li>
+            <li><svg width="15" height="15" aria-hidden="true"><use href="#i-check"/></svg><span><code>wire2mcp bundle</code>: unlimited endpoints with Dockerfile, <code>mcp-config.json</code> and <code>openapi.json</code></span></li>
+            <li><svg width="15" height="15" aria-hidden="true"><use href="#i-check"/></svg><span><code>wire2mcp export-spec</code>: unlimited endpoints, OpenAPI 3.1, Postman v2.1 and pytest contract tests</span></li>
+            <li><svg width="15" height="15" aria-hidden="true"><use href="#i-check"/></svg><span>Offline Ed25519 license, zero telemetry</span></li>
+            <li><svg width="15" height="15" aria-hidden="true"><use href="#i-check"/></svg><span><span data-field="seats">1 developer seat</span> · CI via <code>WIRE2MCP_LICENSE</code></span></li>
           </ul>
-          <button class="btn btn-acid" type="button" data-buy="pro_indie">Buy Pro Indie <span class="arrow" aria-hidden="true">→</span></button>
+          <button class="btn btn-primary" type="button" data-buy="pro_indie">Buy Pro Indie <svg class="arrow" width="15" height="15" aria-hidden="true"><use href="#i-arrow"/></svg></button>
           <div class="plan-note" data-field="note"></div>
         </article>
 
         <article class="plan" data-plan="pro_team">
-          <div class="plan-name"><span data-field="name">Pro Team</span><span class="plan-code">pro_team</span></div>
-          <div class="price"><b data-field="price">$99</b><span>one-time · lifetime</span></div>
+          <div class="plan-head">
+            <div class="plan-name"><span data-field="name">Pro Team</span></div>
+            <span class="plan-code">pro_team</span>
+          </div>
+          <div class="price"><b data-field="price">$99</b><span>USD · one-time · lifetime</span></div>
           <p class="plan-sub">For teams that run generated clients and contract tests in CI.</p>
           <ul class="feats">
-            <li class="inherit">Everything in Pro Indie</li>
-            <li><span data-field="seats">5 developer seats</span></li>
-            <li>CI and headless use through <code>WIRE2MCP_LICENSE</code></li>
-            <li>One license for your whole team's machines and pipelines</li>
+            <li class="inherit"><svg width="15" height="15" aria-hidden="true"><use href="#i-check"/></svg><span>Everything in Pro Indie</span></li>
+            <li><svg width="15" height="15" aria-hidden="true"><use href="#i-check"/></svg><span><span data-field="seats">5 developer seats</span></span></li>
+            <li><svg width="15" height="15" aria-hidden="true"><use href="#i-check"/></svg><span>CI and headless use through <code>WIRE2MCP_LICENSE</code></span></li>
+            <li><svg width="15" height="15" aria-hidden="true"><use href="#i-check"/></svg><span>One license for your team's machines and pipelines</span></li>
           </ul>
-          <button class="btn btn-ghost" type="button" data-buy="pro_team">Buy Pro Team <span class="arrow" aria-hidden="true">→</span></button>
+          <button class="btn btn-ghost" type="button" data-buy="pro_team">Buy Pro Team <svg class="arrow" width="15" height="15" aria-hidden="true"><use href="#i-arrow"/></svg></button>
           <div class="plan-note" data-field="note"></div>
         </article>
       </div>
@@ -534,10 +1245,10 @@ footer a:hover { color: var(--ink); }
       <p class="billing-note" id="billing-note" hidden></p>
 
       <div class="trust">
-        <div><b>Offline license</b>An Ed25519-signed key, checked locally. Works on air-gapped machines.</div>
-        <div><b>Zero telemetry</b>Nothing about your captures or usage leaves your machine.</div>
-        <div><b>One-time payment</b>Lifetime license for the version line you buy into. No renewals.</div>
-        <div><b>Open core</b>The engine is MIT on GitHub. Read every line that touches your traffic.</div>
+        <div><b>Offline license</b><span>An Ed25519-signed token checked locally. Works on air-gapped machines.</span></div>
+        <div><b>Zero telemetry</b><span>Nothing about your captures or usage leaves your machine.</span></div>
+        <div><b>One-time payment</b><span>Lifetime license for the version line you buy into. No renewals.</span></div>
+        <div><b>Open core</b><span>The engine is MIT on GitHub. Read every line that touches your traffic.</span></div>
       </div>
     </div>
   </section>
@@ -545,64 +1256,91 @@ footer a:hover { color: var(--ink); }
   <section id="activate">
     <div class="wrap">
       <div class="sec-head">
-        <div class="sec-num"><b>04</b> / Activate</div>
-        <div>
-          <h2>Licensed in under a minute.</h2>
-          <p>No login and no license server at runtime. The code from your email becomes an offline token stored on your machine.</p>
-        </div>
+        <h2>Licensed in under a minute.</h2>
+        <p>No login and no license server at runtime. The code from your email becomes an offline token stored on your machine.</p>
       </div>
-      <div class="steps">
-        <div class="step">
-          <div class="n">STEP 1</div>
-          <h3>Check out</h3>
-          <p>Pick a plan and enter your email. We send your license code there after payment.</p>
-          <span class="snip">→ license code in your inbox</span>
-        </div>
-        <div class="step">
-          <div class="n">STEP 2</div>
-          <h3>Activate</h3>
-          <p>Run once per machine. The key is verified offline from then on.</p>
-          <code class="snip">wire2mcp auth activate &lt;CODE&gt;</code>
-        </div>
-        <div class="step">
-          <div class="n">STEP 3</div>
-          <h3>Bundle</h3>
-          <p>Turn a full capture into a deployable MCP server project.</p>
-          <code class="snip">wire2mcp bundle session.har -o ./my-mcp</code>
+      <div class="activate-grid">
+        <ol class="act-steps">
+          <li>
+            <span class="step-no">STEP 1</span>
+            <h3>Check out</h3>
+            <p>Pick a plan and enter your email. Creem sends your license code and signed offline token there after payment.</p>
+            <div class="cmd">
+              <code><span class="prompt">→</span> W2M-XXXX-XXXX-XXXX · w2m_pro_… in your inbox</code>
+            </div>
+          </li>
+          <li>
+            <span class="step-no">STEP 2</span>
+            <h3>Activate</h3>
+            <p>Run once per machine. The key is verified offline from then on; check it anytime with <code>wire2mcp auth status</code>.</p>
+            <div class="cmd">
+              <code id="cmd-activate">wire2mcp auth activate W2M-XXXX-XXXX-XXXX</code>
+              <button class="copy" type="button" data-copy-target="cmd-activate">Copy</button>
+            </div>
+          </li>
+          <li>
+            <span class="step-no">STEP 3</span>
+            <h3>Bundle</h3>
+            <p>Turn a full capture into a deployable multi-endpoint MCP server project.</p>
+            <div class="cmd">
+              <code id="cmd-bundle">wire2mcp bundle session.har -o ./my-mcp --lang ts</code>
+              <button class="copy" type="button" data-copy-target="cmd-bundle">Copy</button>
+            </div>
+          </li>
+        </ol>
+
+        <div class="exchange">
+          <h3>Already have a license code?</h3>
+          <p>Exchange a short <code>W2M-…</code> code for the signed Ed25519 token right here. Nothing is stored in this browser.</p>
+          <form class="exchange-form" id="activate-form" novalidate>
+            <div class="field">
+              <label for="activate-code">License code from email</label>
+              <input class="input" id="activate-code" name="code" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="W2M-…" required>
+            </div>
+            <button class="btn btn-ghost btn-block" type="submit" id="activate-btn">Get offline token</button>
+            <p class="err" id="activate-err" role="alert"></p>
+          </form>
+          <div class="token-out" id="activate-token-out" hidden>
+            <div class="token-meta" id="activate-token-meta"></div>
+            <div class="token-box">
+              <code id="activate-token-value"></code>
+              <button class="copy" type="button" data-copy-target="activate-token-value">Copy</button>
+            </div>
+            <p class="token-help">Then paste it into <code>wire2mcp auth activate &lt;TOKEN&gt;</code>, or set <code>WIRE2MCP_LICENSE</code> in CI.</p>
+          </div>
         </div>
       </div>
     </div>
   </section>
 
   <section id="faq">
-    <div class="wrap">
-      <div class="sec-head">
-        <div class="sec-num"><b>05</b> / FAQ</div>
-        <div><h2>Questions</h2></div>
+    <div class="wrap faq-grid">
+      <div>
+        <h2>Questions</h2>
       </div>
       <div class="faq">
         <details>
-          <summary>Does wire2mcp send my captured traffic anywhere?</summary>
+          <summary>Does wire2mcp send my captured traffic anywhere?<span class="ico" aria-hidden="true"><svg width="14" height="14"><use href="#i-plus"/></svg></span></summary>
           <div class="ans"><p>No. Ingest, analysis and export run on your machine. <code>wire2mcp inspect</code> makes no network requests at all. Ablation and verification replay requests only against the target API in your capture, and skip mutating methods such as <code>DELETE</code>, <code>PUT</code> or GraphQL mutations unless you pass <code>--allow-mutations</code>.</p></div>
         </details>
         <details>
-          <summary>What does Pro add over the free CLI?</summary>
-          <div class="ans"><p><code>wire2mcp bundle</code> turns every endpoint in a capture into one MCP server project with a Dockerfile and ready-to-paste Claude and Cursor config. <code>wire2mcp export-spec</code> writes an OpenAPI 3.1 document, a Postman v2.1 collection and pytest contract tests. Single-endpoint export, ablation and everything else stays free.</p></div>
+          <summary>What does Pro add over the free CLI?<span class="ico" aria-hidden="true"><svg width="14" height="14"><use href="#i-plus"/></svg></span></summary>
+          <div class="ans"><p><code>wire2mcp bundle</code> turns every endpoint in a capture into one MCP server project with a Dockerfile, <code>mcp-config.json</code> and <code>openapi.json</code>; the free CLI bundles up to 2 endpoints. <code>wire2mcp export-spec</code> writes an OpenAPI 3.1 document, a Postman v2.1 collection and pytest contract tests for unlimited endpoints, while the free CLI emits a 1-endpoint <code>--preview</code>. Single-endpoint export, ablation and everything else stays free.</p></div>
         </details>
         <details>
-          <summary>How does the offline license work?</summary>
+          <summary>How does the offline license work?<span class="ico" aria-hidden="true"><svg width="14" height="14"><use href="#i-plus"/></svg></span></summary>
           <div class="ans"><p>Your license is an Ed25519-signed token. <code>wire2mcp auth activate &lt;CODE&gt;</code> exchanges the emailed code for that token once, and from then on the CLI checks the signature locally. There is no phone-home and no telemetry.</p></div>
         </details>
         <details>
-          <summary>Can I use Pro in CI?</summary>
-          <div class="ans"><p>Yes, with Pro Team. Set the offline token as the <code>WIRE2MCP_LICENSE</code> environment variable on your runner, and headless commands use it without an activation step.</p></div>
+          <summary>Can I use Pro in CI?<span class="ico" aria-hidden="true"><svg width="14" height="14"><use href="#i-plus"/></svg></span></summary>
+          <div class="ans"><p>Yes, with Pro Indie or Pro Team. Set the offline token as the <code>WIRE2MCP_LICENSE</code> environment variable on your runner, and headless commands use it without an activation step.</p></div>
         </details>
         <details>
-          <summary>What counts as a seat?</summary>
+          <summary>What counts as a seat?<span class="ico" aria-hidden="true"><svg width="14" height="14"><use href="#i-plus"/></svg></span></summary>
           <div class="ans"><p>One developer. Pro Indie covers one person across their own machines. Pro Team covers five developers plus your CI pipelines.</p></div>
         </details>
         <details>
-          <summary>I paid but didn't get the email.</summary>
+          <summary>I paid but didn't get the email.<span class="ico" aria-hidden="true"><svg width="14" height="14"><use href="#i-plus"/></svg></span></summary>
           <div class="ans"><p>Check spam first. If it's still missing after a few minutes, open an issue on <a href="https://github.com/jimmer-code/wire2mcp/issues" rel="noopener">GitHub</a> with your checkout email (no license codes in public issues) and we'll resend it.</p></div>
         </details>
       </div>
@@ -612,7 +1350,8 @@ footer a:hover { color: var(--ink); }
 
 <footer>
   <div class="wrap">
-    <span>wire2mcp · MIT core · Pro license</span>
+    <span class="foot-brand">wire2mcp <span class="foot-pro">PRO</span></span>
+    <span>MIT core · offline Ed25519 Pro license · no telemetry</span>
     <nav aria-label="Footer">
       <a href="https://github.com/jimmer-code/wire2mcp" rel="noopener">GitHub</a>
       <a href="https://github.com/jimmer-code/wire2mcp/issues" rel="noopener">Support</a>
@@ -625,20 +1364,21 @@ footer a:hover { color: var(--ink); }
   <form id="checkout-form" novalidate>
     <div class="dlg-head">
       <div>
-        <div class="eyebrow"><span class="dot"></span>Checkout</div>
         <h2 id="dlg-title">wire2mcp Pro</h2>
       </div>
-      <button class="dlg-x" type="button" id="dlg-close" aria-label="Close">×</button>
+      <button class="dlg-x" type="button" id="dlg-close" aria-label="Close">
+        <svg width="16" height="16" aria-hidden="true"><use href="#i-close"/></svg>
+      </button>
     </div>
     <div class="dlg-body">
       <div class="dlg-sum"><span id="dlg-desc">Lifetime license</span><b id="dlg-price">$39</b></div>
       <div class="field">
         <label for="checkout-email">Email for your license code</label>
-        <input class="input" id="checkout-email" name="email" type="email" autocomplete="email" inputmode="email" placeholder="you@company.dev" required>
+        <input class="input" id="checkout-email" name="email" type="email" autocomplete="email" inputmode="email" autocapitalize="none" spellcheck="false" placeholder="you@company.dev" required>
       </div>
-      <button class="btn btn-acid" type="submit" id="checkout-submit">Continue to payment <span class="arrow" aria-hidden="true">→</span></button>
+      <button class="btn btn-primary btn-block" type="submit" id="checkout-submit">Continue to payment <svg class="arrow" width="15" height="15" aria-hidden="true"><use href="#i-arrow"/></svg></button>
       <p class="err" id="checkout-err" role="alert"></p>
-      <p class="dlg-fine">You'll be redirected to our payment provider. One-time charge in USD, no subscription. The license code is emailed after payment.</p>
+      <p class="dlg-fine">You'll be redirected to our payment provider, Creem. One-time charge in USD, no subscription. The license code and signed token are emailed after payment.</p>
     </div>
   </form>
 </dialog>
@@ -656,6 +1396,31 @@ footer a:hover { color: var(--ink); }
   })();
   const api = (path) => new URL(basePath + "api/" + path.replace(/^\/+/, ""), location.origin).toString();
 
+  // ---------- theme toggle: strict light default, persisted in localStorage ----------
+  const THEME_KEY = "wire2mcp.theme";
+  const rootEl = document.documentElement;
+  const themeToggle = document.getElementById("theme-toggle");
+  const themeMeta = document.getElementById("meta-theme-color");
+  function syncThemeUi() {
+    const dark = rootEl.dataset.theme === "dark";
+    const label = dark ? "Switch to light mode" : "Switch to night mode";
+    themeToggle.setAttribute("aria-label", label);
+    themeToggle.setAttribute("title", label);
+    if (themeMeta) themeMeta.setAttribute("content", dark ? "#08090a" : "#f4f6f5");
+  }
+  function applyTheme(theme, persist) {
+    const next = theme === "dark" ? "dark" : "light";
+    rootEl.dataset.theme = next;
+    if (persist) {
+      try { localStorage.setItem(THEME_KEY, next); } catch { /* storage unavailable */ }
+    }
+    syncThemeUi();
+  }
+  applyTheme(rootEl.dataset.theme === "dark" ? "dark" : "light", false);
+  themeToggle.addEventListener("click", () => {
+    applyTheme(rootEl.dataset.theme === "dark" ? "light" : "dark", true);
+  });
+
   async function call(path, body) {
     const opts = body === undefined
       ? { headers: { accept: "application/json" } }
@@ -664,7 +1429,7 @@ footer a:hover { color: var(--ink); }
     let data = null;
     try { data = await res.json(); } catch { /* non-JSON body */ }
     if (!res.ok) {
-      const msg = (data && (data.error || data.message)) || `Request failed (${res.status})`;
+      const msg = (data && (data.message || data.error)) || `Request failed (${res.status})`;
       throw new Error(typeof msg === "string" ? msg : `Request failed (${res.status})`);
     }
     return data;
@@ -676,32 +1441,34 @@ footer a:hover { color: var(--ink); }
     if (!btn) return;
     const el = document.getElementById(btn.dataset.copyTarget);
     if (!el) return;
+    const label = btn.dataset.copyLabel || "Copy";
+    if (!btn.dataset.copyLabel) btn.dataset.copyLabel = btn.textContent.trim() || label;
     try {
       await navigator.clipboard.writeText(el.textContent.trim());
-      btn.textContent = "COPIED";
+      btn.textContent = "Copied";
       btn.classList.add("done");
     } catch {
       const r = document.createRange(); r.selectNodeContents(el);
       const s = getSelection(); s.removeAllRanges(); s.addRange(r);
-      btn.textContent = "SELECTED";
+      btn.textContent = "Selected";
     }
-    setTimeout(() => { btn.textContent = "COPY"; btn.classList.remove("done"); }, 1600);
+    setTimeout(() => { btn.textContent = btn.dataset.copyLabel || label; btn.classList.remove("done"); }, 1600);
   });
 
   // ---------- hero ablation demo ----------
   const HEADERS = [
-    ["user-agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_6) AppleWebKit/537.36", 0],
-    ["accept", "application/json, text/plain, */*", 0],
-    ["accept-language", "en-US,en;q=0.9,de;q=0.7", 0],
-    ["authorization", "Bearer ${WIRE2MCP_AUTHORIZATION}", 1],
-    ["sec-ch-ua", "\"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"", 0],
+    ["user-agent", "Mozilla/5.0 (Mac 14_6)", 0],
+    ["accept", "application/json, */*", 0],
+    ["accept-language", "en-US,en;q=0.9", 0],
+    ["authorization", "${WIRE2MCP_AUTHORIZATION}", 1],
+    ["sec-ch-ua", "\"Chromium\";v=\"131\"", 0],
     ["sec-fetch-site", "same-site", 0],
     ["x-client-version", "web/4.18.2", 1],
-    ["referer", "https://shop.example/account/orders?tab=recent", 0],
-    ["cookie: _ga", "GA1.2.1849302281.1735180012", 0],
-    ["cookie: _fbp", "fb.1.1735180012931.2019384756", 0],
+    ["referer", "shop.example/orders", 0],
+    ["cookie: _ga", "GA1.2.184930", 0],
+    ["cookie: _fbp", "fb.1.173518", 0],
     ["cookie: sid", "${WIRE2MCP_COOKIE_SID}", 1],
-    ["x-datadog-trace-id", "4492178730027716183", 0],
+    ["x-datadog-trace-id", "4492178730027716", 0],
     ["dnt", "1", 0],
   ];
   const list = document.getElementById("hdrs");
@@ -709,18 +1476,25 @@ footer a:hover { color: var(--ink); }
   const statKeep = document.getElementById("stat-keep");
   const statProbes = document.getElementById("stat-probes");
   const termState = document.getElementById("term-state");
-  const rows = HEADERS.map(([k, v]) => {
+  const STATE_LABEL = { "": "—", probe: "probe", cut: "cut", keep: "keep" };
+  const rows = HEADERS.map(([k, v], i) => {
     const li = document.createElement("li");
+    const idx = document.createElement("span"); idx.className = "idx"; idx.textContent = String(i).padStart(2, "0");
     const ks = document.createElement("span"); ks.className = "k"; ks.textContent = k + ":";
     const vs = document.createElement("span"); vs.className = "v"; vs.textContent = v;
-    li.append(ks, vs); list.append(li);
-    return li;
+    const st = document.createElement("span"); st.className = "st"; st.textContent = "—";
+    li.append(idx, ks, vs, st); list.append(li);
+    return { li, st, keep: HEADERS[i][2] === 1 };
   });
+  const setState = (row, state) => {
+    row.li.className = state;
+    row.st.textContent = STATE_LABEL[state];
+  };
   statIn.textContent = String(HEADERS.length);
   const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
   const finalState = () => {
-    rows.forEach((li, i) => li.className = HEADERS[i][2] ? "keep" : "cut");
-    statKeep.textContent = String(HEADERS.filter(h => h[2]).length);
+    rows.forEach((row) => setState(row, row.keep ? "keep" : "cut"));
+    statKeep.textContent = String(HEADERS.filter(h => h[2] === 1).length);
     statProbes.textContent = "9";
     termState.textContent = "minimal set";
   };
@@ -730,23 +1504,22 @@ footer a:hover { color: var(--ink); }
     const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     (async function loop() {
       for (;;) {
-        rows.forEach(li => li.className = "");
+        rows.forEach((row) => setState(row, ""));
         statKeep.textContent = "–"; statProbes.textContent = "0"; termState.textContent = "probing";
         await sleep(900);
-        // bulk noise probe first (one verified probe drops universal browser noise)
+        // one verified bulk probe drops universal browser noise
         let probes = 1; statProbes.textContent = String(probes);
         const bulk = [1, 2, 4, 5, 12];
-        bulk.forEach(i => rows[i].classList.add("probe"));
+        bulk.forEach(i => setState(rows[i], "probe"));
         await sleep(650);
-        bulk.forEach(i => { rows[i].classList.remove("probe"); rows[i].classList.add("cut"); });
+        bulk.forEach(i => setState(rows[i], "cut"));
         // bisection over the rest
         const rest = rows.map((_, i) => i).filter(i => !bulk.includes(i));
         for (const i of rest) {
-          rows[i].classList.add("probe");
+          setState(rows[i], "probe");
           probes += 1; statProbes.textContent = String(probes);
           await sleep(380);
-          rows[i].classList.remove("probe");
-          rows[i].classList.add(HEADERS[i][2] ? "keep" : "cut");
+          setState(rows[i], rows[i].keep ? "keep" : "cut");
         }
         finalState();
         statProbes.textContent = String(probes);
@@ -812,7 +1585,7 @@ HEADERS = {
 
   ⟦✓⟧ all endpoints bundled · leak scan clean
   ⟦→⟧ docker run -i --rm --env-file .env.local shop-mcp`,
-    spec: `‹$› wire2mcp export-spec session.har -o ./spec
+    spec: `‹$› wire2mcp export-spec session.har -o ./spec --format both
 
 ./spec
 ├── openapi.json             # OpenAPI 3.1
@@ -823,12 +1596,20 @@ HEADERS = {
   ⟦✓⟧ credentials → \${WIRE2MCP_*}, leak scan clean
   ⟦→⟧ uv run pytest spec/test_contract.py`,
   };
+  const PANEL_FILES = {
+    export: "terminal — wire2mcp export session.har",
+    mcp: "out/mcp_server.py — generated",
+    bundle: "terminal — wire2mcp bundle session.har",
+    spec: "terminal — wire2mcp export-spec session.har",
+  };
   const code = document.getElementById("panel-code");
+  const codeFname = document.getElementById("code-fname");
   const tabs = [...document.querySelectorAll("#tabs .tab")];
   function select(tab, focus) {
     tabs.forEach(t => { const on = t === tab; t.setAttribute("aria-selected", String(on)); t.tabIndex = on ? 0 : -1; });
     code.setAttribute("aria-labelledby", tab.id);
     code.innerHTML = hl(PANELS[tab.dataset.panel]);
+    codeFname.textContent = PANEL_FILES[tab.dataset.panel] || "";
     if (focus) tab.focus();
   }
   tabs.forEach(t => t.addEventListener("click", () => select(t)));
@@ -930,39 +1711,56 @@ HEADERS = {
   if (status === "success") {
     const s = document.getElementById("success");
     s.hidden = false;
-    const code = params.get("code");
-    if (code) document.getElementById("exchange-code").value = code;
+    const codeParam = params.get("code");
+    if (codeParam) document.getElementById("exchange-code").value = codeParam;
     requestAnimationFrame(() => s.scrollIntoView({ block: "start" }));
   } else if (status === "cancel" || status === "cancelled" || status === "canceled") {
     document.getElementById("cancelled").hidden = false;
   }
 
-  const xForm = document.getElementById("exchange-form");
-  const xCode = document.getElementById("exchange-code");
-  const xBtn = document.getElementById("exchange-btn");
-  const xErr = document.getElementById("exchange-err");
-  xForm.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    xErr.textContent = "";
-    const value = xCode.value.trim();
-    if (!value) { xErr.textContent = "Paste the license code from your email."; xCode.focus(); return; }
-    xBtn.disabled = true; xBtn.textContent = "Exchanging…";
-    try {
-      const data = await call("license/exchange", { code: value });
-      if (!data || typeof data.token !== "string") throw new Error("No token returned.");
-      document.getElementById("token-value").textContent = data.token;
-      const meta = document.getElementById("token-meta");
-      meta.replaceChildren(...[
-        data.tier && `tier ${data.tier}`,
-        Number.isFinite(data.seats) && seatText(data.seats),
-        data.licenseId && `id ${data.licenseId}`,
-      ].filter(Boolean).map(t => { const sp = document.createElement("span"); sp.textContent = t; return sp; }));
-      document.getElementById("token-out").hidden = false;
-    } catch (ex) {
-      xErr.textContent = ex instanceof Error ? ex.message : "Exchange failed.";
-    } finally {
-      xBtn.disabled = false; xBtn.textContent = "Get offline token";
-    }
+  // ---------- license code exchange (success banner + activate section) ----------
+  function wireExchange({ form: f, input, btn, errEl, out, meta, value }) {
+    f.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      errEl.textContent = "";
+      const codeValue = input.value.trim();
+      if (!codeValue) { errEl.textContent = "Paste the license code from your email."; input.focus(); return; }
+      const originalLabel = btn.textContent;
+      btn.disabled = true; btn.textContent = "Exchanging…";
+      try {
+        const data = await call("license/exchange", { code: codeValue });
+        if (!data || typeof data.token !== "string") throw new Error("No token returned.");
+        value.textContent = data.token;
+        meta.replaceChildren(...[
+          data.tier && `tier ${data.tier}`,
+          Number.isFinite(data.seats) && seatText(data.seats),
+          data.licenseId && `id ${data.licenseId}`,
+        ].filter(Boolean).map(t => { const sp = document.createElement("span"); sp.textContent = t; return sp; }));
+        out.hidden = false;
+      } catch (ex) {
+        errEl.textContent = ex instanceof Error ? ex.message : "Exchange failed.";
+      } finally {
+        btn.disabled = false; btn.textContent = originalLabel;
+      }
+    });
+  }
+  wireExchange({
+    form: document.getElementById("exchange-form"),
+    input: document.getElementById("exchange-code"),
+    btn: document.getElementById("exchange-btn"),
+    errEl: document.getElementById("exchange-err"),
+    out: document.getElementById("token-out"),
+    meta: document.getElementById("token-meta"),
+    value: document.getElementById("token-value"),
+  });
+  wireExchange({
+    form: document.getElementById("activate-form"),
+    input: document.getElementById("activate-code"),
+    btn: document.getElementById("activate-btn"),
+    errEl: document.getElementById("activate-err"),
+    out: document.getElementById("activate-token-out"),
+    meta: document.getElementById("activate-token-meta"),
+    value: document.getElementById("activate-token-value"),
   });
 })();
 </script>
